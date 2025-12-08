@@ -4,15 +4,8 @@
 DEFAULT_RESIZE_HANDLE_SIZE = 10
 DEFAULT_TEXT_OFFSET_Y = 35
 
-# Processing Constants
-DEFAULT_CONFIDENCE_THRESHOLD = 0.3
-DEFAULT_IOU_THRESHOLD = 0.5
-MIN_FRAME_DIMENSION = 100
-MIN_ROI_SIZE = 20
-
 # Video Constants
 DEFAULT_FPS = 30
-SUPPORTED_VIDEO_FORMATS = ['.mp4', '.avi', '.mkv', '.mov', '.wmv']
 
 # Detection Constants
 DETECTION_COLOR = (255, 0, 255)  # Magenta

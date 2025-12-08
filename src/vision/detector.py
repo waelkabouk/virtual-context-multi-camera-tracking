@@ -7,7 +7,7 @@ import torch
 from ultralytics import YOLO
 from ..utils.exceptions import ModelLoadError, ProcessingError
 from ..utils.validators import validate_model_path, validate_frame_dimensions
-from .tracker import TrackerConfig
+from .tracker import get_tracker_config_path
 from .annotator import FrameAnnotator
 
 
@@ -55,7 +55,7 @@ class ObjectDetector:
         except Exception as e:
             raise ModelLoadError(f"Failed to load YOLO model: {e}") from e
         
-        self.tracker_config = TrackerConfig(tracker_config_path)
+        self.tracker_config_path = get_tracker_config_path(tracker_config_path)
         self.annotator = FrameAnnotator()
         
         # COCO class names
@@ -98,7 +98,7 @@ class ObjectDetector:
                 persist=True,
                 conf=self.conf_threshold,
                 iou=self.iou_threshold,
-                tracker=self.tracker_config.get_path()
+                tracker=self.tracker_config_path
             )
             
             boxes = []

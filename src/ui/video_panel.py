@@ -12,8 +12,8 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QImage, QPixmap, QFont
 from .crop_rectangle import CropRectangle
+from .workers.video_loader import VideoLoaderWorker
 from ..utils.constants import DEFAULT_FPS
-from ..utils.validators import validate_video_path
 from ..utils.logger import setup_logger
 
 logger = setup_logger()
@@ -36,6 +36,7 @@ class VideoPanel(QWidget):
         self.parent = parent
         self.index = index
         self.cap: Optional[cv2.VideoCapture] = None
+        self.video_path: Optional[str] = None  # Store video file path for processing
         self.playing = False
         self.frame: Optional[np.ndarray] = None
         self.current_frame = 0
@@ -46,6 +47,10 @@ class VideoPanel(QWidget):
         self.x = 0
         self.y = 0
         self.current_pixmap: Optional[QPixmap] = None
+        
+        # Playback timer (replaces QTimer.singleShot for thread safety)
+        self.playback_timer = QTimer(self)
+        self.playback_timer.timeout.connect(self.show_frame)
         
         # FPS tracking
         self.frame_times: Deque[float] = deque(maxlen=30)  # Track last 30 frames
@@ -86,6 +91,10 @@ class VideoPanel(QWidget):
         self.pause_button = QPushButton("Pause")
         self.stop_button = QPushButton("Stop")
         
+        # Initially disable pause and stop buttons (no video loaded)
+        self.pause_button.setEnabled(False)
+        self.stop_button.setEnabled(False)
+        
         self.controls_layout.addWidget(self.play_button)
         self.controls_layout.addWidget(self.pause_button)
         self.controls_layout.addWidget(self.stop_button)
@@ -116,6 +125,8 @@ class VideoPanel(QWidget):
         self.stop_button.clicked.connect(self.stop_video)
         self.slider.valueChanged.connect(self.seek_video)
         self.seek_button.clicked.connect(lambda: self.seek_to_timestamp())
+        # Allow Enter key to trigger seek
+        self.seek_input.returnPressed.connect(lambda: self.seek_to_timestamp())
     
     def update_dimensions(self) -> None:
         """Update dimensions from crop rectangle (if available)."""
@@ -146,20 +157,31 @@ class VideoPanel(QWidget):
             self.frame_times.clear()
             self.current_fps = 0.0
             self.last_frame_time = None
+            # Enable pause button when playing, stop button always enabled when video loaded
+            self.pause_button.setEnabled(True)
+            self.stop_button.setEnabled(True)
+            # Start timer and show first frame
+            interval = int(1000 / self.fps) if self.fps > 0 else 33
+            self.playback_timer.start(interval)
             self.show_frame()
     
     def show_frame(self) -> None:
-        """Show current frame and schedule next."""
+        """Show current frame (called by timer)."""
         if self.playing and self.cap and self.cap.isOpened():
             ret, self.frame = self.cap.read()
             if ret:
                 self.current_frame += 1
+                # Block signals to prevent recursive seek_video() calls
+                self.slider.blockSignals(True)
                 self.slider.setValue(self.current_frame)
+                self.slider.blockSignals(False)
                 self.update_time_label()
                 self.show_frame_on_label(self.frame)
-                QTimer.singleShot(int(1000 / self.fps), self.show_frame)
+                # Timer will automatically call this again
             else:
+                # End of video
                 self.playing = False
+                self.playback_timer.stop()
     
     def _update_fps(self) -> None:
         """Calculate and update FPS based on frame timing."""
@@ -219,8 +241,12 @@ class VideoPanel(QWidget):
     
     def pause_video(self) -> None:
         """Pause video playback."""
-        if self.playing:
+        if self.cap is not None and self.playing:
             self.playing = False
+            self.playback_timer.stop()
+            # Pause button remains enabled (can resume), stop button always enabled when video loaded
+            self.pause_button.setEnabled(True)
+            self.stop_button.setEnabled(True)
             if hasattr(self.parent, 'status_label'):
                 self.parent.status_label.setText(f"Video {self.index + 1} Paused")
     
@@ -228,22 +254,37 @@ class VideoPanel(QWidget):
         """Stop video playback."""
         if self.cap is not None:
             self.playing = False
+            self.playback_timer.stop()
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             self.current_frame = 0
             self.image_label.clear()
+            # Block signals to prevent recursive seek_video() calls
+            self.slider.blockSignals(True)
             self.slider.setValue(0)
+            self.slider.blockSignals(False)
             self.update_time_label()
             # Reset FPS tracking
             self.frame_times.clear()
             self.current_fps = 0.0
             self.last_frame_time = None
             self.fps_label.hide()
+            # Stop button always enabled when video loaded, pause button enabled when video loaded
+            self.pause_button.setEnabled(True)
+            self.stop_button.setEnabled(True)
     
     def seek_video(self) -> None:
         """Seek to slider position."""
         if self.cap is not None:
             self.current_frame = self.slider.value()
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.current_frame)
+            # Verify frame position after seek to handle edge cases
+            actual_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+            if actual_frame != self.current_frame:
+                self.current_frame = actual_frame
+                # Update slider to match actual position without triggering signal
+                self.slider.blockSignals(True)
+                self.slider.setValue(self.current_frame)
+                self.slider.blockSignals(False)
             self.update_time_label()
             if not self.playing:
                 self.show_frame()
@@ -292,15 +333,29 @@ class VideoPanel(QWidget):
             total_time_in_seconds = minutes * 60 + seconds + milliseconds / 1000.0
             frame_number = int(total_time_in_seconds * self.fps)
             
+            # Block signals to prevent recursive seek_video() calls
+            self.slider.blockSignals(True)
             self.slider.setValue(frame_number)
+            self.slider.blockSignals(False)
             self.current_frame = frame_number
             if self.cap:
                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.current_frame)
+                # Verify frame position after seek
+                actual_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+                if actual_frame != self.current_frame:
+                    self.current_frame = actual_frame
+                    self.slider.blockSignals(True)
+                    self.slider.setValue(self.current_frame)
+                    self.slider.blockSignals(False)
             self.update_time_label()
             if not self.playing:
                 self.show_frame()
         except (ValueError, AttributeError) as e:
-            logger.warning(f"Invalid timestamp format: {timestamp}. Use mm:ss.sss")
+            error_msg = f"Invalid timestamp format: {timestamp}. Use mm:ss.sss"
+            logger.warning(error_msg)
+            # Provide user-visible feedback
+            if hasattr(self.parent, 'status_label'):
+                self.parent.status_label.setText(error_msg)
 
 
 class SourceVideoPanel(VideoPanel):
@@ -333,9 +388,17 @@ class SourceVideoPanel(VideoPanel):
         self.open_button = QPushButton("Open Video")
         self.controls_layout.addWidget(self.open_button)
         self.open_button.clicked.connect(self.open_video)
+        
+        # Video loader worker
+        self.video_loader: Optional[VideoLoaderWorker] = None
     
     def open_video(self) -> None:
-        """Open video file."""
+        """Open video file asynchronously."""
+        # Prevent opening new video while one is loading
+        if self.video_loader and self.video_loader.isRunning():
+            logger.warning("Video loading already in progress")
+            return
+        
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Open Video",
@@ -344,32 +407,61 @@ class SourceVideoPanel(VideoPanel):
         )
         
         if file_path:
-            try:
-                validate_video_path(file_path)
-                self.cap = cv2.VideoCapture(file_path)
-                
-                if not self.cap.isOpened():
-                    logger.error(f"Failed to open video: {file_path}")
-                    if hasattr(self.parent, 'status_label'):
-                        self.parent.status_label.setText(f"Failed to open: {file_path}")
-                    return
-                
-                self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                self.fps = self.cap.get(cv2.CAP_PROP_FPS) or DEFAULT_FPS
-                self.playing = False
-                self.current_frame = 0
-                self.slider.setMaximum(self.total_frames)
-                self.update_time_label()
-                self.show_preview()
-                
-                if hasattr(self.parent, 'status_label'):
-                    self.parent.status_label.setText(f"Loaded: {file_path}")
-                logger.info(f"Video loaded: {file_path}")
+            # Show loading status
+            if hasattr(self.parent, 'status_label'):
+                self.parent.status_label.setText(f"Loading video {self.index + 1}...")
+            self.open_button.setEnabled(False)
+            self.open_button.setText("Loading...")
             
-            except Exception as e:
-                logger.error(f"Error opening video: {e}", exc_info=True)
-                if hasattr(self.parent, 'status_label'):
-                    self.parent.status_label.setText(f"Error: {str(e)}")
+            # Load video asynchronously
+            self.video_loader = VideoLoaderWorker(file_path)
+            self.video_loader.video_loaded.connect(self._on_video_loaded)
+            self.video_loader.error.connect(self._on_video_error)
+            self.video_loader.start()
+    
+    def _on_video_loaded(self, cap, total_frames: int, fps: float, file_path: str) -> None:
+        """Handle video loaded signal."""
+        try:
+            # Stop any ongoing playback
+            if self.playing:
+                self.playing = False
+                self.playback_timer.stop()
+            
+            # Release old video if exists
+            if self.cap:
+                self.cap.release()
+            
+            self.cap = cap
+            self.video_path = file_path  # Store video path for processing
+            self.total_frames = total_frames
+            self.fps = fps
+            self.playing = False
+            self.current_frame = 0
+            self.slider.setMaximum(self.total_frames)
+            self.update_time_label()
+            self.show_preview()
+            
+            if hasattr(self.parent, 'status_label'):
+                self.parent.status_label.setText(f"Loaded: Video {self.index + 1}")
+            # Ensure pause and stop buttons are enabled after video loads
+            self.pause_button.setEnabled(True)
+            self.stop_button.setEnabled(True)
+            logger.info(f"Video loaded successfully")
+        except Exception as e:
+            logger.error(f"Error setting up video: {e}", exc_info=True)
+            if hasattr(self.parent, 'status_label'):
+                self.parent.status_label.setText(f"Error: {str(e)}")
+        finally:
+            self.open_button.setEnabled(True)
+            self.open_button.setText("Open Video")
+    
+    def _on_video_error(self, error_msg: str) -> None:
+        """Handle video loading error."""
+        logger.error(f"Video loading error: {error_msg}")
+        if hasattr(self.parent, 'status_label'):
+            self.parent.status_label.setText(f"Error: {error_msg}")
+        self.open_button.setEnabled(True)
+        self.open_button.setText("Open Video")
 
 
 class ResultVideoPanel(VideoPanel):
@@ -425,7 +517,10 @@ class ResultVideoPanel(VideoPanel):
             
             # Batch widget updates: update slider and time label every 5 frames
             if self.current_frame % 5 == 0 or self.current_frame == 1:
+                # Block signals to prevent recursive seek_video() calls
+                self.slider.blockSignals(True)
                 self.slider.setValue(self.current_frame)
+                self.slider.blockSignals(False)
                 self.update_time_label()
             
             # Always update image display (visual feedback is most important)

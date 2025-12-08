@@ -16,6 +16,8 @@ from ..utils.logger import setup_logger
 from ..vision.detector import ObjectDetector
 from ..processing.worker_thread import ProcessingWorker
 from .video_panel import SourceVideoPanel, ResultVideoPanel
+from .workers.detector_loader import DetectorLoaderWorker
+from .workers.result_loader import ResultLoaderWorker
 
 logger = setup_logger()
 
@@ -36,27 +38,106 @@ class VideoPlayerApp(QMainWindow):
         self.worker: Optional[ProcessingWorker] = None
         self.detected_fps: Optional[int] = None  # Store detected FPS for later use
         
-        # Load YOLO detector
+        # YOLO detector (loaded asynchronously)
         self.detector: Optional[ObjectDetector] = None
-        self._load_detector()
+        self.detector_loader: Optional[DetectorLoaderWorker] = None
+        self.result_loader: Optional[ResultLoaderWorker] = None
+        
+        # Store processing caps for cleanup on cancel
+        self.processing_caps: List[cv2.VideoCapture] = []
         
         self._setup_ui()
+        # Load detector asynchronously after UI setup
+        self._load_detector_async()
         logger.info("Application initialized")
     
-    def _load_detector(self) -> None:
-        """Load YOLO detector."""
-        try:
-            self.detector = ObjectDetector(
-                model_path=self.config.model_path,
-                conf_threshold=self.config.model_conf_threshold,
-                iou_threshold=self.config.model_iou_threshold,
-                tracker_config_path=self.config.model_tracker_config,
-                classes=self.config.model_classes
-            )
-            logger.info("YOLO detector loaded successfully")
-        except Exception as e:
-            logger.error(f"Failed to load detector: {e}", exc_info=True)
-            self.detector = None
+    def _load_detector_async(self) -> None:
+        """Load YOLO detector asynchronously."""
+        self.status_label.setText("Status: Loading detector...")
+        self.detector_loader = DetectorLoaderWorker(
+            model_path=self.config.model_path,
+            conf_threshold=self.config.model_conf_threshold,
+            iou_threshold=self.config.model_iou_threshold,
+            tracker_config_path=self.config.model_tracker_config,
+            classes=self.config.model_classes
+        )
+        self.detector_loader.detector_loaded.connect(self._on_detector_loaded)
+        self.detector_loader.error.connect(self._on_detector_error)
+        self.detector_loader.start()
+    
+    def _on_detector_loaded(self, detector: ObjectDetector) -> None:
+        """Handle detector loaded signal."""
+        self.detector = detector
+        self.status_label.setText("Status: Ready")
+        logger.info("YOLO detector loaded successfully")
+    
+    def _on_detector_error(self, error_msg: str) -> None:
+        """Handle detector loading error."""
+        self.detector = None
+        self.status_label.setText(f"Status: {error_msg}")
+        logger.error(f"Detector loading failed: {error_msg}")
+    
+    def _disable_controls(self) -> None:
+        """Disable all controls during processing."""
+        # Change process button to cancel button
+        self.process_button.setText("Cancel Processing")
+        self.process_button.setEnabled(True)
+        # Disconnect process_videos and connect cancel handler
+        self.process_button.clicked.disconnect()
+        self.process_button.clicked.connect(self._cancel_processing)
+        
+        self.default_parameters_button.setEnabled(False)
+        self.normalize_checkbox.setEnabled(False)
+        self.stack_checkbox.setEnabled(False)
+        self.yolo_checkbox.setEnabled(False)
+        # Disable video panel controls
+        for panel in self.panels:
+            panel.play_button.setEnabled(False)
+            panel.pause_button.setEnabled(False)
+            panel.stop_button.setEnabled(False)
+            panel.open_button.setEnabled(False)
+            panel.slider.setEnabled(False)
+            panel.seek_button.setEnabled(False)
+            panel.seek_input.setEnabled(False)
+        # Disable result panel controls if it exists
+        if self.result_panel is not None:
+            self.result_panel.play_button.setEnabled(False)
+            self.result_panel.pause_button.setEnabled(False)
+            self.result_panel.stop_button.setEnabled(False)
+            self.result_panel.slider.setEnabled(False)
+            self.result_panel.seek_button.setEnabled(False)
+            self.result_panel.seek_input.setEnabled(False)
+    
+    def _enable_controls(self) -> None:
+        """Re-enable all controls after processing."""
+        # Restore process button
+        self.process_button.setText("Process Videos")
+        self.process_button.setEnabled(True)
+        # Disconnect cancel handler and reconnect process_videos
+        self.process_button.clicked.disconnect()
+        self.process_button.clicked.connect(self.process_videos)
+        
+        self.default_parameters_button.setEnabled(True)
+        self.normalize_checkbox.setEnabled(True)
+        self.stack_checkbox.setEnabled(True)
+        self.yolo_checkbox.setEnabled(True)
+        # Re-enable video panel controls
+        for panel in self.panels:
+            panel.play_button.setEnabled(True)
+            panel.pause_button.setEnabled(True)
+            panel.stop_button.setEnabled(True)
+            panel.open_button.setEnabled(True)
+            panel.slider.setEnabled(True)
+            panel.seek_button.setEnabled(True)
+            panel.seek_input.setEnabled(True)
+        # Re-enable result panel controls if it exists
+        if self.result_panel is not None:
+            self.result_panel.play_button.setEnabled(True)
+            self.result_panel.pause_button.setEnabled(True)
+            self.result_panel.stop_button.setEnabled(True)
+            self.result_panel.slider.setEnabled(True)
+            self.result_panel.seek_button.setEnabled(True)
+            self.result_panel.seek_input.setEnabled(True)
     
     def _setup_ui(self) -> None:
         """Set up UI components."""
@@ -219,17 +300,38 @@ class VideoPlayerApp(QMainWindow):
                 self.result_panel.height = result_video_height
                 self.result_panel.image_label.setFixedSize(result_video_width, result_video_height)
             
-            # Check if all videos are loaded
-            caps = []
+            # Check if all videos are loaded and get file paths
+            video_paths = []
             for panel in self.panels:
-                if panel.cap is not None and panel.cap.isOpened():
-                    caps.append(panel.cap)
+                if panel.video_path and panel.cap is not None and panel.cap.isOpened():
+                    video_paths.append(panel.video_path)
+                else:
+                    self.status_label.setText(
+                        f"Please load all {self.config.ui_num_cameras} videos before processing."
+                    )
+                    return
             
-            if len(caps) < self.config.ui_num_cameras:
+            if len(video_paths) < self.config.ui_num_cameras:
                 self.status_label.setText(
                     f"Please load all {self.config.ui_num_cameras} videos before processing."
                 )
                 return
+            
+            # Create separate VideoCapture instances for processing (thread safety)
+            # This ensures processing and playback don't share VideoCapture objects
+            caps = []
+            for video_path in video_paths:
+                processing_cap = cv2.VideoCapture(video_path)
+                if not processing_cap.isOpened():
+                    # Release already created caps
+                    for cap in caps:
+                        cap.release()
+                    self.status_label.setText(f"Failed to open video for processing: {video_path}")
+                    return
+                caps.append(processing_cap)
+            
+            # Store caps for cleanup on cancel
+            self.processing_caps = caps
             
             # Auto-detect input FPS from first video
             input_fps = caps[0].get(cv2.CAP_PROP_FPS)
@@ -272,6 +374,16 @@ class VideoPlayerApp(QMainWindow):
             output_dir.mkdir(parents=True, exist_ok=True)
             output_path = str(output_dir / self.config.processing_output_filename)
             
+            # Check if YOLO is requested but detector not loaded
+            if self.yolo_checkbox.isChecked() and self.detector is None:
+                self.status_label.setText("Status: Detector is still loading. Please wait...")
+                QMessageBox.warning(
+                    self,
+                    "Detector Not Ready",
+                    "YOLO detector is still loading. Please wait for it to finish before processing with YOLO enabled."
+                )
+                return
+            
             # Create worker thread
             detector = self.detector if self.yolo_checkbox.isChecked() else None
             source_width = self.config.ui_main_width // self.config.ui_num_cameras
@@ -299,8 +411,7 @@ class VideoPlayerApp(QMainWindow):
             self.worker.error.connect(self._on_processing_error)
             
             # Disable controls
-            self.process_button.setEnabled(False)
-            self.process_button.setText("Processing...")
+            self._disable_controls()
             
             # Start processing
             self.worker.start()
@@ -310,6 +421,9 @@ class VideoPlayerApp(QMainWindow):
             error_msg = f"Processing error: {str(e)}"
             logger.error(error_msg, exc_info=True)
             self.status_label.setText(error_msg)
+            # Cleanup and re-enable controls on error
+            self._cleanup_processing_caps()
+            self._enable_controls()
             QMessageBox.critical(self, "Error", error_msg)
     
     def _on_progress_updated(self, current: int, total: int) -> None:
@@ -324,51 +438,119 @@ class VideoPlayerApp(QMainWindow):
     
     def _on_processing_finished(self, output_path: str) -> None:
         """Handle processing completion."""
-        self.process_button.setEnabled(True)
-        self.process_button.setText("Process Videos")
+        # Wait for processing worker to finish before cleanup
+        if self.worker and self.worker.isRunning():
+            self.worker.wait(5000)  # Wait up to 5 seconds
         
+        self._cleanup_processing_caps()
+        self._enable_controls()
+        self.status_label.setText("Status: Loading result video...")
+        
+        # Clean up worker reference
+        self.worker = None
+        
+        # Load result video asynchronously - store as instance variable to prevent garbage collection
+        self.result_loader = ResultLoaderWorker(output_path, self.detected_fps or 30)
+        self.result_loader.result_loaded.connect(self._on_result_loaded)
+        self.result_loader.error.connect(self._on_result_error)
+        self.result_loader.start()
+    
+    def _on_result_loaded(self, cap, total_frames: int, fps: float) -> None:
+        """Handle result video loaded signal."""
         try:
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                self.result_panel.cap = cv2.VideoCapture(output_path)
-                self.result_panel.total_frames = int(
-                    self.result_panel.cap.get(cv2.CAP_PROP_FRAME_COUNT)
-                )
-                # Use detected FPS instead of reading from output video
-                self.result_panel.fps = self.detected_fps if self.detected_fps else 30
-                self.result_panel.slider.setMaximum(self.result_panel.total_frames)
-                self.result_panel.show_preview()
-                self.result_panel.is_streaming = False
-                
-                frame_count = self.result_panel.total_frames
-                self.status_label.setText(
-                    f"Processing completed. {frame_count} frames processed."
-                )
-                logger.info(f"Processing completed: {output_path}")
-            else:
-                raise ProcessingError("Result video file is empty or missing")
-        
+            self.result_panel.cap = cap
+            self.result_panel.total_frames = total_frames
+            self.result_panel.fps = fps
+            self.result_panel.slider.setMaximum(total_frames)
+            self.result_panel.show_preview()
+            self.result_panel.is_streaming = False
+            
+            self.status_label.setText(
+                f"Processing completed. {total_frames} frames processed."
+            )
+            logger.info(f"Result video loaded successfully")
         except Exception as e:
-            error_msg = f"Error loading result: {str(e)}"
+            error_msg = f"Error setting up result: {str(e)}"
             logger.error(error_msg, exc_info=True)
             self.status_label.setText(error_msg)
             QMessageBox.critical(self, "Error", error_msg)
+        finally:
+            # Wait for result_loader thread to finish and clean up
+            if self.result_loader and self.result_loader.isRunning():
+                self.result_loader.wait(2000)  # Wait up to 2 seconds
+            self.result_loader = None
+    
+    def _on_result_error(self, error_msg: str) -> None:
+        """Handle result loading error."""
+        logger.error(f"Result loading error: {error_msg}")
+        self.status_label.setText(f"Error: {error_msg}")
+        QMessageBox.critical(self, "Error", error_msg)
+        # Wait for result_loader thread to finish and clean up
+        if self.result_loader and self.result_loader.isRunning():
+            self.result_loader.wait(2000)  # Wait up to 2 seconds
+        self.result_loader = None
+    
+    def _cancel_processing(self) -> None:
+        """Cancel ongoing processing."""
+        if self.worker and self.worker.isRunning():
+            logger.info("Cancelling processing...")
+            self.status_label.setText("Status: Cancelling processing...")
+            self.worker.cancel()
+            # Wait a bit for worker to stop
+            self.worker.wait(2000)
+            # Cleanup will happen in _on_processing_finished or _on_processing_error
+            self._cleanup_processing_caps()
+            self._enable_controls()
+            self.status_label.setText("Status: Processing cancelled")
+            logger.info("Processing cancelled by user")
+    
+    def _cleanup_processing_caps(self) -> None:
+        """Clean up processing VideoCapture objects."""
+        for cap in self.processing_caps:
+            if cap is not None and cap.isOpened():
+                cap.release()
+        self.processing_caps = []
+        
+        # Also cleanup worker caps if they exist
+        if self.worker and hasattr(self.worker, 'caps'):
+            for cap in self.worker.caps:
+                if cap is not None and cap.isOpened():
+                    cap.release()
     
     def _on_processing_error(self, error_msg: str) -> None:
         """Handle processing error."""
-        self.process_button.setEnabled(True)
-        self.process_button.setText("Process Videos")
+        # Wait for processing worker to finish before cleanup
+        if self.worker and self.worker.isRunning():
+            self.worker.wait(5000)  # Wait up to 5 seconds
+        
+        self._cleanup_processing_caps()
+        self._enable_controls()
         self.status_label.setText(f"Error: {error_msg}")
         logger.error(f"Processing error: {error_msg}")
+        
+        # Clean up worker reference
+        self.worker = None
+        
         QMessageBox.critical(self, "Processing Error", error_msg)
     
     def closeEvent(self, event) -> None:
         """Handle window close event with proper cleanup."""
         self.is_running = False
         
-        # Cancel worker if running
+        # Cancel detector loader if running
+        if self.detector_loader and self.detector_loader.isRunning():
+            self.detector_loader.terminate()
+            self.detector_loader.wait(2000)
+        
+        # Cancel processing worker if running
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.worker.wait(5000)  # Wait up to 5 seconds
+        
+        # Cancel result loader if running
+        if self.result_loader and self.result_loader.isRunning():
+            self.result_loader.terminate()
+            self.result_loader.wait(2000)
         
         # Release all video resources
         for panel in self.panels:
