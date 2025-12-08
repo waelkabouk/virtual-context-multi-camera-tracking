@@ -1,0 +1,23 @@
+model:
+  path: "models/yolo11x.pt"
+  conf_threshold: 0.3
+  iou_threshold: 0.5
+  tracker_config: "config/bytetrack.yaml"
+  classes: ["car", "truck", "bus", "motorbike"]
+
+processing:
+  max_frames: 3000
+  output_fps: 30
+  output_codec: "mp4v"
+  output_dir: "data/output"
+  output_filename: "result_video.mp4"
+
+ui:
+  main_width: 1500
+  main_height: 300
+  window_size: [1800, 800]
+  num_cameras: 3
+
+video:
+  supported_formats: [".mp4", ".avi", ".mkv"]
+

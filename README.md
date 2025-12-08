@@ -1,5 +1,7 @@
 # Virtual Context of Multi-Cameras
 
+A PyQt5-based desktop application for synchronized multi-camera video processing with YOLO object detection and ByteTrack tracking.
+
 ## Table of Contents
 
 1. [Introduction](#introduction)
@@ -9,18 +11,20 @@
    - [Installation](#installation)
    - [Project Structure](#project-structure)
 4. [Configuration](#configuration)
-   - [YOLO Model](#yolo-model)
+   - [Application Configuration](#application-configuration)
+   - [ROI Presets](#roi-presets)
    - [ByteTrack Settings](#bytetrack-settings)
-   - [Default Parameters](#default-parameters)
 5. [Usage Guide](#usage-guide)
    - [Launching the Application](#launching-the-application)
    - [Loading and Navigating Videos](#loading-and-navigating-videos)
    - [Defining Regions of Interest (ROI)](#defining-regions-of-interest-roi)
    - [Processing Pipeline](#processing-pipeline)
    - [Result Panel Playback](#result-panel-playback)
-6. [Customization](#customization)
-7. [Troubleshooting & Tips](#troubleshooting--tips)
-8. [Contributing](#contributing)
+6. [Architecture](#architecture)
+7. [Development](#development)
+8. [Troubleshooting & Tips](#troubleshooting--tips)
+9. [Contributing](#contributing)
+10. [Documentation](#documentation)
 
 ---
 
@@ -33,14 +37,18 @@
 - **Multi-Source Input**: Simultaneously load and synchronize three video files.
 - **Interactive ROI**: Drag-and-resize translucent rectangles to specify processing regions.
 - **Standard Controls**: Play, pause, stop, and frame-wise navigation via sliders and timestamp input.
-- **Preset Loading**: Import ROI coordinates and start times from `default_parameters.txt`.
+- **Preset Loading**: Import ROI coordinates and start times from YAML configuration.
+- **Modular Architecture**: Clean separation of UI, processing, and vision components.
+- **Background Processing**: Non-blocking video processing with progress updates.
 - **Modular Pipeline**:
   - _Normalization_: Crop and resize frames to consistent dimensions.
   - _Stacking_: Concatenate frames horizontally or process primary source only.
   - _Detection_: Apply Ultralytics YOLO and ByteTrack for object detection and tracking.
 - **Real-Time Preview**: Stream processed frames to a dedicated result panel during execution.
-- **Output Export**: Save and reload the result video (`result_video.mp4` by default).
+- **Output Export**: Save and reload the result video (configurable output path).
 - **Robust Cleanup**: Ensures all video captures and GUI resources are released on exit.
+- **Comprehensive Logging**: Structured logging with file and console output.
+- **Type Safety**: Full type hints throughout the codebase.
 
 ## Getting Started
 
@@ -82,37 +90,103 @@
    pip install PyQt5 opencv-python numpy cvzone ultralytics
    ```
 4. **Place Configuration Files**
-   - YOLO model (e.g., `yolo11x.pt`)
-   - `bytetrack.yaml`
-   - `default_parameters.txt` (optional)
+   - YOLO model (e.g., `models/yolo11x.pt`)
+   - Configuration files are in `config/` directory (created automatically)
 
 ### Project Structure
 
 ```
-/ project_root
-|-- main.py                # Core application
-|-- yolo11x.pt             # YOLO model weights
-|-- bytetrack.yaml         # ByteTrack configuration
-|-- default_parameters.txt # ROI & timestamp presets
-|-- requirements.txt       # Python dependencies
-|-- README.md              # This document
+project_root/
+├── src/                    # Source code
+│   ├── main.py            # Application entry point
+│   ├── ui/                 # UI components
+│   │   ├── main_window.py # Main window
+│   │   ├── video_panel.py # Video panels
+│   │   └── crop_rectangle.py # ROI widget
+│   ├── processing/         # Video processing
+│   │   ├── video_processor.py
+│   │   ├── frame_processor.py
+│   │   └── worker_thread.py
+│   ├── vision/             # Computer vision
+│   │   ├── detector.py    # YOLO detector
+│   │   ├── tracker.py     # ByteTrack config
+│   │   └── annotator.py   # Frame annotation
+│   └── utils/              # Utilities
+│       ├── config.py       # Configuration
+│       ├── validators.py   # Validation
+│       ├── logger.py       # Logging
+│       └── exceptions.py   # Custom exceptions
+├── config/                 # Configuration files
+│   ├── app_config.yaml    # Main configuration
+│   ├── roi_presets.yaml   # ROI presets
+│   └── bytetrack.yaml      # Tracker config
+├── models/                 # Model files (gitignored)
+│   └── yolo11x.pt
+├── data/                   # Data directories
+│   ├── input/             # Input videos
+│   └── output/             # Output videos
+├── logs/                   # Log files
+├── docs/                   # Documentation
+│   ├── ARCHITECTURE.md
+│   ├── CONFIGURATION.md
+│   ├── DEVELOPMENT.md
+│   └── API.md
+├── requirements.txt        # Dependencies
+├── MIGRATION.md            # Migration guide
+└── README.md               # This document
 ```
 
 ## Configuration
 
-### YOLO Model
+The application uses YAML-based configuration files in the `config/` directory.
 
-- Default: `yolo11x.pt` loaded in `VideoPlayerApp`
-- To use a different model:
-  1. Place your model file in the project root.
-  2. Update:
-     ```python
-     self.model = YOLO('your_model.pt')
-     ```
+### Application Configuration
+
+Edit `config/app_config.yaml` to configure:
+
+- **Model settings**: Path, confidence threshold, IoU threshold, classes
+- **Processing settings**: Max frames, output FPS, codec, output directory
+- **UI settings**: Panel dimensions, window size, number of cameras
+
+Example:
+
+```yaml
+model:
+  path: "models/yolo11x.pt"
+  conf_threshold: 0.3
+  iou_threshold: 0.5
+  classes: ["car", "truck", "bus", "motorbike"]
+
+processing:
+  max_frames: 3000
+  output_fps: 30
+  output_codec: "mp4v"
+  output_dir: "data/output"
+  output_filename: "result_video.mp4"
+```
+
+See [CONFIGURATION.md](docs/CONFIGURATION.md) for complete reference.
+
+### ROI Presets
+
+Define ROI presets in `config/roi_presets.yaml`:
+
+```yaml
+presets:
+  default:
+    - roi: [0, 0, 500, 300]
+      start_time: "00:00.500"
+    - roi: [107, 0, 345, 297]
+      start_time: "00:02.000"
+    - roi: [111, 0, 389, 291]
+      start_time: "00:03.300"
+```
+
+The application also supports the legacy `default_parameters.txt` format as a fallback.
 
 ### ByteTrack Settings
 
-Edit `bytetrack.yaml` to tune tracking:
+Edit `config/bytetrack.yaml` to tune tracking parameters:
 
 ```yaml
 tracker_type: 'bytetrack'
@@ -126,36 +200,18 @@ min_box_area: 10
 frame_rate: 30
 ```
 
-Adjust paths in `apply_yolo` if needed:
-
-```python
-results = self.model.track(frame_copy, persist=True, conf=0.3, iou=0.5, tracker='bytetrack.yaml')
-```
-
-### Default Parameters
-
-Define ROIs and start times for each source. Format per line:
-
-```
-x,y,width,height,mm:ss.sss
-```
-
-Example:
-
-```
-0,0,500,300,00:00.500
-107,0,345,297,00:02.000
-111,0,389,291,00:03.300
-```
-
-Load via **Use Default Parameters** button.
-
 ## Usage Guide
 
 ### Launching the Application
 
 ```bash
-python main.py
+python -m src.main
+```
+
+or
+
+```bash
+python src/main.py
 ```
 
 This initializes the Qt event loop and displays the main window.
@@ -175,44 +231,104 @@ This initializes the Qt event loop and displays the main window.
 ### Processing Pipeline
 
 1. Set desired options:
-   - Normalize Videos
-   - Stack Horizontally
-   - Apply YOLO
+   - **Normalize Videos**: Crop and resize frames to ROI
+   - **Stack Horizontally**: Concatenate frames side-by-side
+   - **Apply YOLO**: Detect and track objects
 2. Click **Process Videos**.
-3. Workflow:
-   - Captures starting frame indexes from sliders.
-   - Calculates minimum frame range (capped at 3000 frames).
-   - Initializes/updates the result panel.
-   - Iterates: read, crop, resize, stack, detect, track, preview, and write frames.
-   - Maintains UI responsiveness via `QApplication.processEvents()`.
+3. Processing runs in background thread:
+   - Captures starting frame indexes from sliders
+   - Calculates minimum frame range (capped at configured max_frames)
+   - Initializes/updates the result panel
+   - Iterates: read, crop, resize, stack, detect, track, preview, and write frames
+   - Updates progress in real-time
+   - Maintains UI responsiveness (non-blocking)
 4. On finish, output is saved and loaded for playback.
 
 ### Result Panel Playback
 
 Use the same controls as source panels to review the exported video.
 
-## Customization
+## Architecture
 
-- **Detection Classes & Thresholds**: Modify `apply_yolo` logic.
-- **Output Filename**: Change `result_video.mp4` in `process_videos`.
-- **Tracking Parameters**: Tweak `bytetrack.yaml`.
-- **Default Presets**: Extend parsing in `set_default_parameters`.
+The application follows a modular architecture:
+
+- **UI Layer** (`src/ui/`): PyQt5 user interface components
+- **Processing Layer** (`src/processing/`): Video processing and frame manipulation
+- **Vision Layer** (`src/vision/`): Object detection and tracking
+- **Utils Layer** (`src/utils/`): Configuration, validation, and logging
+
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed architecture documentation.
+
+## Development
+
+### Setup Development Environment
+
+1. Clone the repository
+2. Create virtual environment: `python -m venv venv`
+3. Install dependencies: `pip install -r requirements.txt`
+4. Run application: `python -m src.main`
+
+### Code Style
+
+- Follow PEP 8
+- Use type hints for all functions
+- Add docstrings (Google style)
+- Use `snake_case` for variables, `PascalCase` for classes
+
+See [DEVELOPMENT.md](docs/DEVELOPMENT.md) for development guidelines.
+
+## Documentation
+
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) - System architecture and design
+- [CONFIGURATION.md](docs/CONFIGURATION.md) - Configuration reference
+- [DEVELOPMENT.md](docs/DEVELOPMENT.md) - Development guide
+- [API.md](docs/API.md) - API documentation
+- [MIGRATION.md](MIGRATION.md) - Migration guide from old version
 
 ## Troubleshooting & Tips
 
-- **Model Errors**: Verify model path and compatibility.
-- **Video I/O Issues**: Ensure correct codecs and file access.
-- **ROI Malfunction**: Check panel/frame size alignment.
-- **Performance**: Use lighter models, reduce ROI, enable GPU, or lower frame cap.
-- **Export Failures**: Try alternative codecs (e.g., `XVID`) and confirm write permissions.
+### Common Issues
+
+- **ModuleNotFoundError**: Ensure you're running from project root directory
+- **Model Errors**: Verify model path in `config/app_config.yaml` and file exists
+- **ConfigError**: Check YAML syntax in configuration files
+- **Video I/O Issues**: Ensure correct codecs and file access permissions
+- **ROI Malfunction**: Check panel/frame size alignment
+- **Processing Hangs**: Check logs in `logs/app.log` for errors
+
+### Performance Tips
+
+- **GPU Acceleration**: YOLO automatically uses GPU if CUDA is available
+- **Reduce Frame Count**: Lower `max_frames` in config for faster testing
+- **Lighter Models**: Use smaller YOLO models (yolo11n instead of yolo11x)
+- **Codec Selection**: Try different codecs (XVID, H264) if export fails
+- **Memory Issues**: Reduce `max_frames` or process shorter video segments
+
+### Logging
+
+Check `logs/app.log` for detailed error messages and debugging information.
 
 ## Contributing
 
-1. Fork the repo and create a branch.
-2. Adhere to PEP 8; include docstrings.
-3. Test across platforms.
-4. Submit a detailed pull request.
+1. Fork the repository and create a feature branch
+2. Follow the code style guidelines (PEP 8, type hints, docstrings)
+3. Test your changes thoroughly
+4. Update documentation if needed
+5. Submit a detailed pull request
+
+See [DEVELOPMENT.md](docs/DEVELOPMENT.md) for contribution guidelines.
+
+## License
+
+[Add your license information here]
+
+## Acknowledgments
+
+- [Ultralytics YOLO](https://github.com/ultralytics/ultralytics)
+- [ByteTrack](https://github.com/ifzhang/ByteTrack)
+- [PyQt5](https://www.riverbankcomputing.com/software/pyqt/)
+- [OpenCV](https://opencv.org/)
 
 ---
 
-_End of README._
+_For detailed API documentation, see [docs/API.md](docs/API.md)_

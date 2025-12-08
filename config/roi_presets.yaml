@@ -1,0 +1,9 @@
+presets:
+  default:
+    - roi: [0, 0, 500, 300]
+      start_time: "00:00.500"
+    - roi: [107, 0, 345, 297]
+      start_time: "00:02.000"
+    - roi: [111, 0, 389, 291]
+      start_time: "00:03.300"
+

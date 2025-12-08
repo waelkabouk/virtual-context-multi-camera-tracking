@@ -1,4 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.pyc
+*.pyo
 
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Video files
+*.mp4
+*.avi
+*.mkv
+result_video.mp4
+
+# Model files
 *.pt
+models/*.pt
 
-data/
+# Data directories
+data/output/*
+!data/output/.gitkeep
+
+# Logs
+logs/*.log
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Old files (to be removed after migration)
+main_old.py
