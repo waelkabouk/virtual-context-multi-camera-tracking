@@ -54,3 +54,4 @@ def setup_logger(name: str = "multi_camera_tracking", log_level: int = logging.I
     
     return logger
 
+

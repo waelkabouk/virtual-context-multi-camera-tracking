@@ -238,3 +238,4 @@ class CropRectangle(QWidget):
         self.rect = QRect(x, y, width, height)
         self.update()
 
+

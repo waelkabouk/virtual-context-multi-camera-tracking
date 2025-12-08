@@ -6,7 +6,7 @@ model:
   classes: ["car", "truck", "bus", "motorbike"]
 
 processing:
-  max_frames: 3000
+  max_frames: 30000
   output_fps: 30
   output_codec: "mp4v"
   output_dir: "data/output"

@@ -3,6 +3,8 @@
 from typing import List, Optional, Tuple
 import cv2
 import numpy as np
+import queue
+import threading
 from PyQt5.QtCore import QThread, pyqtSignal
 from ..utils.exceptions import ProcessingError
 from ..utils.logger import setup_logger
@@ -67,11 +69,112 @@ class ProcessingWorker(QThread):
         self._is_cancelled = False
         self.frame_processor = FrameProcessor()
         self.video_processor = VideoProcessor(source_width, source_height)
+        
+        # Queues for parallel I/O processing
+        self.input_queue = queue.Queue(maxsize=15)  # Raw frames from reader
+        self.output_queue = queue.Queue(maxsize=15)  # Processed frames for writer
     
     def cancel(self) -> None:
         """Cancel processing."""
         self._is_cancelled = True
+        # Signal threads to stop by putting sentinel values
+        try:
+            # Clear queues and signal stop
+            while not self.input_queue.empty():
+                try:
+                    self.input_queue.get_nowait()
+                except queue.Empty:
+                    break
+            self.input_queue.put(None)
+            
+            while not self.output_queue.empty():
+                try:
+                    self.output_queue.get_nowait()
+                except queue.Empty:
+                    break
+            self.output_queue.put(None)
+        except Exception:
+            pass  # Ignore errors during cleanup
         logger.info("Processing cancelled by user")
+    
+    def _reader_thread(self, total_frames: int) -> None:
+        """
+        Reader thread that pre-reads frames from all cameras.
+        
+        Args:
+            total_frames: Total number of frames to read
+        """
+        try:
+            for frame_idx in range(total_frames):
+                if self._is_cancelled:
+                    break
+                
+                # Read frames from all cameras
+                frames = self.frame_processor.read_frames_sync(self.caps)
+                if not frames:
+                    logger.warning(f"Failed to read frames at index {frame_idx}")
+                    self.input_queue.put(None)  # Signal end of reading
+                    break
+                
+                # Put frames in queue (blocking if queue is full)
+                self.input_queue.put((frame_idx, frames))
+            
+            # Signal end of reading
+            self.input_queue.put(None)
+            logger.debug("Reader thread finished")
+        
+        except Exception as e:
+            logger.error(f"Reader thread error: {e}", exc_info=True)
+            self.input_queue.put(None)  # Signal error/end
+    
+    def _writer_thread(self, writer: cv2.VideoWriter, total_frames: int) -> int:
+        """
+        Writer thread that writes processed frames to video.
+        
+        Args:
+            writer: VideoWriter object
+            total_frames: Total number of frames expected
+            
+        Returns:
+            Number of frames written
+        """
+        frame_count = 0
+        try:
+            while frame_count < total_frames:
+                if self._is_cancelled:
+                    break
+                
+                try:
+                    # Get processed frame from queue with timeout for cancellation checks
+                    item = self.output_queue.get(timeout=1.0)
+                    
+                    if item is None:  # Sentinel value - end of processing
+                        break
+                    
+                    frame_idx, processed_frame = item
+                    
+                    if processed_frame is not None:
+                        # Write frame
+                        self.frame_processor.write_frame(
+                            writer,
+                            processed_frame,
+                            self.output_size
+                        )
+                        frame_count += 1
+                
+                except queue.Empty:
+                    # Timeout - check cancellation and continue
+                    continue
+                except Exception as e:
+                    logger.error(f"Writer thread error writing frame: {e}", exc_info=True)
+                    break
+            
+            logger.debug(f"Writer thread finished: {frame_count} frames written")
+            return frame_count
+        
+        except Exception as e:
+            logger.error(f"Writer thread error: {e}", exc_info=True)
+            return frame_count
     
     def run(self) -> None:
         """Execute video processing."""
@@ -101,36 +204,65 @@ class ProcessingWorker(QThread):
                 self.output_size
             )
             
+            # Start reader and writer threads
+            reader_thread = threading.Thread(
+                target=self._reader_thread,
+                args=(total_frames,),
+                daemon=True
+            )
+            writer_thread = threading.Thread(
+                target=self._writer_thread,
+                args=(writer, total_frames),
+                daemon=True
+            )
+            
+            reader_thread.start()
+            writer_thread.start()
+            
             frame_count = 0
             
             try:
-                for frame_idx in range(total_frames):
+                # Main processing loop: consume from input_queue, process, put in output_queue
+                while frame_count < total_frames:
                     if self._is_cancelled:
                         logger.info("Processing cancelled")
                         break
                     
-                    # Read frames from all cameras
-                    frames = self.frame_processor.read_frames_sync(self.caps)
-                    if not frames:
-                        logger.warning(f"Failed to read frames at index {frame_idx}")
+                    try:
+                        # Get frames from input queue with timeout for cancellation checks
+                        item = self.input_queue.get(timeout=1.0)
+                        
+                        if item is None:  # Sentinel value - end of reading
+                            break
+                        
+                        frame_idx, frames = item
+                        
+                        # Process frames
+                        processed_frame = self._process_frames(frames)
+                        
+                        if processed_frame is not None:
+                            # Put processed frame in output queue
+                            self.output_queue.put((frame_idx, processed_frame))
+                            
+                            # Emit signals for UI update
+                            self.frame_processed.emit(processed_frame)
+                            self.progress_updated.emit(frame_count + 1, total_frames)
+                            
+                            frame_count += 1
+                    
+                    except queue.Empty:
+                        # Timeout - check cancellation and continue
+                        continue
+                    except Exception as e:
+                        logger.error(f"Processing error: {e}", exc_info=True)
                         break
-                    
-                    # Process frames
-                    processed_frame = self._process_frames(frames)
-                    
-                    if processed_frame is not None:
-                        # Write frame
-                        self.frame_processor.write_frame(
-                            writer,
-                            processed_frame,
-                            self.output_size
-                        )
-                        
-                        # Emit signals
-                        self.frame_processed.emit(processed_frame)
-                        self.progress_updated.emit(frame_count + 1, total_frames)
-                        
-                        frame_count += 1
+                
+                # Signal end of processing to writer thread
+                self.output_queue.put(None)
+                
+                # Wait for threads to finish
+                reader_thread.join(timeout=5.0)
+                writer_thread.join(timeout=10.0)
                 
                 writer.release()
                 
@@ -141,6 +273,9 @@ class ProcessingWorker(QThread):
                     raise ProcessingError("No frames processed")
             
             except Exception as e:
+                # Signal threads to stop
+                self.input_queue.put(None)
+                self.output_queue.put(None)
                 writer.release()
                 raise ProcessingError(f"Frame processing error: {e}") from e
         
