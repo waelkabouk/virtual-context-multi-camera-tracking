@@ -196,8 +196,13 @@ class VideoPanel(QWidget):
         # Update FPS tracking
         self._update_fps()
         
-        frame_copy = frame.copy()
-        resized_frame = cv2.resize(frame_copy, (self.width, self.height))
+        # Skip resize if frame is already correct size
+        if frame.shape[1] == self.width and frame.shape[0] == self.height:
+            resized_frame = frame
+        else:
+            frame_copy = frame.copy()
+            resized_frame = cv2.resize(frame_copy, (self.width, self.height))
+        
         cv2_image = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
         
         bytes_per_line = cv2_image.strides[0]
@@ -383,16 +388,17 @@ class ResultVideoPanel(VideoPanel):
         self.is_streaming = False
         self.image_label.setFixedSize(self.width, self.height)
     
-    def pre_stream(self, total_frames: int) -> None:
+    def pre_stream(self, total_frames: int, fps: Optional[float] = None) -> None:
         """
         Prepare for streaming.
         
         Args:
             total_frames: Total number of frames
+            fps: FPS to use (None = use DEFAULT_FPS)
         """
         if not self.is_streaming:
             self.total_frames = total_frames
-            self.fps = DEFAULT_FPS
+            self.fps = fps if fps is not None else DEFAULT_FPS
             self.current_frame = 0
             self.slider.setMaximum(self.total_frames)
             self.update_time_label()
@@ -412,11 +418,16 @@ class ResultVideoPanel(VideoPanel):
             frame: Frame to display
         """
         if self.is_streaming:
-            if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                frame = cv2.resize(frame, (self.width, self.height))
+            # Frame should already be correct size from processing
+            # Resize will be handled in show_frame_on_label if needed
             
             self.current_frame += 1
-            self.slider.setValue(self.current_frame)
-            self.update_time_label()
+            
+            # Batch widget updates: update slider and time label every 5 frames
+            if self.current_frame % 5 == 0 or self.current_frame == 1:
+                self.slider.setValue(self.current_frame)
+                self.update_time_label()
+            
+            # Always update image display (visual feedback is most important)
             self.show_frame_on_label(frame)
 

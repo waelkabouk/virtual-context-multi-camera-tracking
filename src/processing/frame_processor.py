@@ -110,14 +110,17 @@ class FrameProcessor:
         Args:
             writer: VideoWriter object
             frame: Frame to write
-            target_size: Target size (resizes if provided)
+            target_size: Target size (resizes if provided and needed)
             
         Raises:
             ValidationError: If frame is invalid
         """
-        validate_frame_dimensions(frame)
+        # Skip validation for performance when we trust the processing pipeline
+        # validate_frame_dimensions(frame)
         
+        # Optimize: Check size first, skip resize if already correct (most common case)
         if target_size:
+            # Only resize if frame size doesn't match target
             if frame.shape[1] != target_size[0] or frame.shape[0] != target_size[1]:
                 frame = cv2.resize(frame, target_size)
         

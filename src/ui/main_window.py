@@ -34,6 +34,7 @@ class VideoPlayerApp(QMainWindow):
         self.config = config or Config()
         self.is_running = True
         self.worker: Optional[ProcessingWorker] = None
+        self.detected_fps: Optional[int] = None  # Store detected FPS for later use
         
         # Load YOLO detector
         self.detector: Optional[ObjectDetector] = None
@@ -230,6 +231,16 @@ class VideoPlayerApp(QMainWindow):
                 )
                 return
             
+            # Auto-detect input FPS from first video
+            input_fps = caps[0].get(cv2.CAP_PROP_FPS)
+            if input_fps and input_fps > 0:
+                self.detected_fps = int(input_fps)
+                logger.info(f"Detected input FPS: {self.detected_fps}")
+            else:
+                # Fallback to config default if FPS detection fails
+                self.detected_fps = self.config.processing_output_fps
+                logger.warning(f"Failed to detect FPS, using default: {self.detected_fps}")
+            
             # Calculate total frames
             min_frame_count = float('inf')
             for cap, start_frame in zip(caps, start_frames):
@@ -246,7 +257,10 @@ class VideoPlayerApp(QMainWindow):
             if hasattr(self.result_panel, 'cap') and self.result_panel.cap:
                 self.result_panel.cap.release()
             self.result_panel.is_streaming = False
-            self.result_panel.pre_stream(min(min_frame_count, self.config.processing_max_frames))
+            self.result_panel.pre_stream(
+                min(min_frame_count, self.config.processing_max_frames),
+                fps=self.detected_fps
+            )
             
             output_size = (result_video_width, result_video_height)
             self.result_panel.width = output_size[0]
@@ -273,7 +287,9 @@ class VideoPlayerApp(QMainWindow):
                 detector=detector,
                 max_frames=self.config.processing_max_frames,
                 source_width=source_width,
-                source_height=self.config.ui_main_height
+                source_height=self.config.ui_main_height,
+                output_fps=self.detected_fps,
+                output_codec=self.config.processing_output_codec
             )
             
             # Connect signals
@@ -317,7 +333,8 @@ class VideoPlayerApp(QMainWindow):
                 self.result_panel.total_frames = int(
                     self.result_panel.cap.get(cv2.CAP_PROP_FRAME_COUNT)
                 )
-                self.result_panel.fps = self.result_panel.cap.get(cv2.CAP_PROP_FPS) or 30
+                # Use detected FPS instead of reading from output video
+                self.result_panel.fps = self.detected_fps if self.detected_fps else 30
                 self.result_panel.slider.setMaximum(self.result_panel.total_frames)
                 self.result_panel.show_preview()
                 self.result_panel.is_streaming = False

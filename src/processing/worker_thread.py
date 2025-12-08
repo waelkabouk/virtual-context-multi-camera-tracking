@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 import queue
 import threading
+import time
 from PyQt5.QtCore import QThread, pyqtSignal
 from ..utils.exceptions import ProcessingError
 from ..utils.logger import setup_logger
@@ -12,6 +13,13 @@ from .frame_processor import FrameProcessor
 from .video_processor import VideoProcessor
 
 logger = setup_logger()
+
+# Maximum UI update rate (FPS) - will be set adaptively based on detected FPS
+# Cap at 60 FPS to prevent UI overload
+MAX_UI_FPS_CAP = 60
+
+# Frame skipping for detection (process every Nth frame)
+DETECTION_SKIP_INTERVAL = 2  # Process detection every 10th frame
 
 
 class ProcessingWorker(QThread):
@@ -35,7 +43,9 @@ class ProcessingWorker(QThread):
         detector=None,
         max_frames: int = 3000,
         source_width: int = 500,
-        source_height: int = 300
+        source_height: int = 300,
+        output_fps: Optional[int] = None,
+        output_codec: str = 'mp4v'
     ):
         """
         Initialize processing worker.
@@ -52,6 +62,8 @@ class ProcessingWorker(QThread):
             max_frames: Maximum frames to process
             source_width: Source video width
             source_height: Source video height
+            output_fps: Output video FPS (None = use default from config)
+            output_codec: Output video codec
         """
         super().__init__()
         self.caps = caps
@@ -67,12 +79,25 @@ class ProcessingWorker(QThread):
         self.source_height = source_height
         
         self._is_cancelled = False
-        self.frame_processor = FrameProcessor()
+        # Use provided output_fps or default to 30
+        fps = output_fps if output_fps is not None else 30
+        self.frame_processor = FrameProcessor(output_fps=fps, output_codec=output_codec)
         self.video_processor = VideoProcessor(source_width, source_height)
+        
+        # Adaptive UI update throttling based on detected FPS
+        # Cap at MAX_UI_FPS_CAP to prevent UI overload, but allow lower FPS for slower videos
+        self.max_ui_fps = min(fps, MAX_UI_FPS_CAP) if fps > 0 else 30
+        self.min_ui_update_interval = 1.0 / self.max_ui_fps
         
         # Queues for parallel I/O processing
         self.input_queue = queue.Queue(maxsize=15)  # Raw frames from reader
         self.output_queue = queue.Queue(maxsize=15)  # Processed frames for writer
+        
+        # UI update throttling
+        self._last_ui_update_time = 0.0
+        
+        # Frame skipping for detection
+        self._frame_counter = 0
     
     def cancel(self) -> None:
         """Cancel processing."""
@@ -154,7 +179,7 @@ class ProcessingWorker(QThread):
                     frame_idx, processed_frame = item
                     
                     if processed_frame is not None:
-                        # Write frame
+                        # Write frame (optimized write_frame skips resize if already correct size)
                         self.frame_processor.write_frame(
                             writer,
                             processed_frame,
@@ -220,6 +245,14 @@ class ProcessingWorker(QThread):
             writer_thread.start()
             
             frame_count = 0
+            self._frame_counter = 0  # Reset frame counter for detection skipping
+            
+            # Detect if frame skipping is active
+            # Frame skipping is active when detector is provided and skip interval > 1
+            _frame_skipping_active = (
+                self.detector is not None and 
+                DETECTION_SKIP_INTERVAL > 1
+            )
             
             try:
                 # Main processing loop: consume from input_queue, process, put in output_queue
@@ -244,8 +277,20 @@ class ProcessingWorker(QThread):
                             # Put processed frame in output queue
                             self.output_queue.put((frame_idx, processed_frame))
                             
-                            # Emit signals for UI update
-                            self.frame_processed.emit(processed_frame)
+                            # Conditionally throttle UI updates based on frame skipping status
+                            if _frame_skipping_active:
+                                # Frame skipping active: emit every frame without throttling
+                                # (frames are processed fast, so no need to throttle)
+                                self.frame_processed.emit(processed_frame)
+                            else:
+                                # No frame skipping: apply adaptive time-based throttling
+                                # Throttle to detected FPS (capped at MAX_UI_FPS_CAP)
+                                current_time = time.time()
+                                if current_time - self._last_ui_update_time >= self.min_ui_update_interval:
+                                    self.frame_processed.emit(processed_frame)
+                                    self._last_ui_update_time = current_time
+                            
+                            # Emit progress update (less frequent, already efficient)
                             self.progress_updated.emit(frame_count + 1, total_frames)
                             
                             frame_count += 1
@@ -314,9 +359,16 @@ class ProcessingWorker(QThread):
             else:
                 result_frame = processed[0]
             
-            # Apply detection if detector is provided
+            # Apply detection if detector is provided (with frame skipping)
             if self.detector:
-                result_frame = self.detector.detect_and_annotate(result_frame)
+                # Only run detection every Nth frame to improve performance
+                if self._frame_counter % DETECTION_SKIP_INTERVAL == 0:
+                    result_frame = self.detector.detect_and_annotate(result_frame)
+                # For skipped frames, return frame without annotations
+                # (frame is still processed and written, just without detection boxes)
+            
+            # Increment frame counter for next frame
+            self._frame_counter += 1
             
             return result_frame
         
