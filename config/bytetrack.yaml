@@ -1,13 +1,15 @@
+
 tracker_type: 'bytetrack'
 
 track_high_thresh: 0.3
-track_low_thresh: 0.2
+track_low_thresh: 0.1
 
-new_track_thresh: 0.68
+new_track_thresh: 0.5
 track_buffer: 100
-match_thresh: 0.9
+match_thresh: 0.8
 
-fuse_score: True
+# Multiplying IoU by the confidence would reject the weak boxes of partly hidden vehicles
+fuse_score: False
 min_box_area: 10
 
 frame_rate: 30

@@ -22,6 +22,7 @@ result_video.mp4
 # Model files
 *.pt
 models/*.pt
+*.onnx
 
 # Data directories
 data/output/*
@@ -37,6 +38,12 @@ logs/*.log
 *.swp
 *.swo
 *~
+
+# Claude Code
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.claude.json
 
 # OS
 .DS_Store

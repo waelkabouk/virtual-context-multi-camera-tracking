@@ -1,9 +1,22 @@
 model:
-  path: "models/yolo11x.pt"
-  conf_threshold: 0.3
+  # yolo11s at image size 1216 finds more vehicles than yolo11x at 640 and is
+  # fast enough for 30 FPS on a GTX 1650 Ti. yolo11x.pt works too, but slower.
+  path: "models/yolo11s.pt"
+  image_size: 1216
+  # Lowest confidence given to ByteTrack. Keep it at or below track_low_thresh.
+  conf_threshold: 0.1
   iou_threshold: 0.5
   tracker_config: "config/bytetrack.yaml"
   classes: ["car", "truck", "bus", "motorbike"]
+
+handoff:
+  # false: Virtual Context as in the thesis. One ByteTrack follows the vehicles
+  #   over the whole stacked frame, without re-identification.
+  # true: extension that is not part of the thesis. Vehicles are matched between
+  #   the views by travel time and appearance. Needs a preset with "handoff"
+  #   routes, see config/roi_presets.yaml.
+  enabled: false
+  reid_model: "models/vehicle_reid.onnx"
 
 processing:
   max_frames: 30000

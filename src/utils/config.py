@@ -70,12 +70,27 @@ class Config:
     @property
     def model_path(self) -> str:
         """Get model file path."""
-        return self.get('model.path', 'models/yolo11x.pt')
+        return self.get('model.path', 'models/yolo11s.pt')
+    
+    @property
+    def model_image_size(self) -> int:
+        """Get network input width."""
+        return self.get('model.image_size', 1216)
+    
+    @property
+    def handoff_enabled(self) -> bool:
+        """Get whether IDs are carried from one camera view to the next."""
+        return bool(self.get('handoff.enabled', False))
+    
+    @property
+    def handoff_reid_model(self) -> str:
+        """Get vehicle re-ID model file path."""
+        return self.get('handoff.reid_model', 'models/vehicle_reid.onnx')
     
     @property
     def model_conf_threshold(self) -> float:
         """Get model confidence threshold."""
-        return self.get('model.conf_threshold', 0.3)
+        return self.get('model.conf_threshold', 0.1)
     
     @property
     def model_iou_threshold(self) -> float:

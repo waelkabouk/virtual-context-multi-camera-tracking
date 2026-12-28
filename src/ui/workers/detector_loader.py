@@ -21,7 +21,9 @@ class DetectorLoaderWorker(QThread):
         conf_threshold: float,
         iou_threshold: float,
         tracker_config_path: str,
-        classes: Optional[list]
+        classes: Optional[list],
+        image_size: int = 1216,
+        reid_model_path: Optional[str] = None
     ):
         """
         Initialize detector loader worker.
@@ -32,6 +34,8 @@ class DetectorLoaderWorker(QThread):
             iou_threshold: IoU threshold
             tracker_config_path: Path to tracker config
             classes: List of class names to detect (None for all)
+            image_size: Network input width
+            reid_model_path: Path to the vehicle re-ID model (None = no hand-off)
         """
         super().__init__()
         self.model_path = model_path
@@ -39,6 +43,8 @@ class DetectorLoaderWorker(QThread):
         self.iou_threshold = iou_threshold
         self.tracker_config_path = tracker_config_path
         self.classes = classes
+        self.image_size = image_size
+        self.reid_model_path = reid_model_path
     
     def run(self) -> None:
         """Load detector in background thread."""
@@ -48,7 +54,9 @@ class DetectorLoaderWorker(QThread):
                 conf_threshold=self.conf_threshold,
                 iou_threshold=self.iou_threshold,
                 tracker_config_path=self.tracker_config_path,
-                classes=self.classes
+                classes=self.classes,
+                image_size=self.image_size,
+                reid_model_path=self.reid_model_path
             )
             logger.info("YOLO detector loaded successfully")
             self.detector_loaded.emit(detector)

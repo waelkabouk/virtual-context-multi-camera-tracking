@@ -1,6 +1,6 @@
 """Video processing utilities."""
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 from ..utils.exceptions import ProcessingError
@@ -47,6 +47,7 @@ class VideoProcessor:
             )
         
         result_frames = []
+        widths = self.normalized_widths(rois, target_height)
         
         for i, (frame, roi) in enumerate(zip(frames, rois)):
             try:
@@ -66,8 +67,7 @@ class VideoProcessor:
                     )
                 
                 # Resize to target height maintaining aspect ratio
-                target_width = int(width * (target_height / height))
-                normalized = cv2.resize(cropped, (target_width, target_height))
+                normalized = cv2.resize(cropped, (widths[i], target_height))
                 
                 result_frames.append(normalized)
             
@@ -76,6 +76,60 @@ class VideoProcessor:
         
         return result_frames
     
+    @staticmethod
+    def normalized_widths(rois: List[Tuple[int, int, int, int]], target_height: int) -> List[int]:
+        """
+        Get the width of each view after normalize_frames().
+
+        Args:
+            rois: List of ROI tuples (x, y, width, height)
+            target_height: Target height for output frames
+
+        Returns:
+            List of widths
+        """
+        return [int(width * (target_height / height)) for _, _, width, height in rois]
+
+    @staticmethod
+    def locate_in_view(
+        box: Tuple[float, float, float, float],
+        roi: Tuple[int, int, int, int],
+        view_size: Tuple[int, int],
+        offset: int = 0
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """
+        Find a box of the camera image in the composite.
+
+        Args:
+            box: Box (x1, y1, x2, y2) in panel coordinates, like the ROI
+            roi: Region (x, y, width, height) that the view shows
+            view_size: Size (width, height) of the view in the composite
+            offset: X position of the view in the composite
+
+        Returns:
+            Box in the composite, cut off at the view, or None if it is outside
+        """
+        x, y, width, height = roi
+        x1, x2 = (min(max((v - x) / width, 0), 1) * view_size[0] + offset for v in box[::2])
+        y1, y2 = (min(max((v - y) / height, 0), 1) * view_size[1] for v in box[1::2])
+        return (x1, y1, x2, y2) if x2 > x1 and y2 > y1 else None
+
+    def crop_source(self, frame: np.ndarray, roi: Tuple[int, int, int, int]) -> np.ndarray:
+        """
+        Crop a ROI from a frame without reducing its resolution.
+
+        Args:
+            frame: Frame in camera resolution
+            roi: ROI (x, y, width, height) in panel coordinates
+
+        Returns:
+            View on the region of the original frame
+        """
+        x, y, width, height = roi
+        sx = frame.shape[1] / self.source_width
+        sy = frame.shape[0] / self.source_height
+        return frame[round(y * sy):round((y + height) * sy), round(x * sx):round((x + width) * sx)]
+
     def stack_frames_horizontally(self, frames: List[np.ndarray]) -> np.ndarray:
         """
         Stack frames horizontally.

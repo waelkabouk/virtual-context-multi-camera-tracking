@@ -1,4 +1,5 @@
 presets:
+  # Used when no other preset names the loaded videos
   default:
     - roi: [0, 0, 500, 300]
       start_time: "00:00.500"
@@ -7,4 +8,148 @@ presets:
     - roi: [111, 0, 389, 291]
       start_time: "00:03.300"
 
+  # Daytime recording: left_camera.mp4, center_camera.mp4, right_camera.mp4.
+  # The clock of the left camera is about 12 s off, the start times correct that.
+  daytime:
+    videos: ["left_camera", "center_camera", "right_camera"]
+    views:
+      - roi: [0, 0, 500, 300]
+        start_time: "00:00.500"
+      - roi: [107, 0, 345, 297]
+        start_time: "00:13.850"
+      - roi: [111, 0, 389, 291]
+        start_time: "00:15.170"
 
+    # Things that the network mistakes for vehicles. A detection that covers the same
+    # area is dropped, vehicles in front of them are kept.
+    #   view: 0 = left, 1 = centre, 2 = right
+    #   box: x1, y1, x2, y2 in the same coordinates as the ROIs
+    false_objects:
+      - {view: 0, box: [464, 272, 485, 289]}   # "logi" watermark
+      - {view: 2, box: [466, 274, 484, 289]}   # "logi" watermark
+      - {view: 0, box: [316, 178, 419, 219]}   # building behind the street
+      - {view: 1, box: [181, 182, 250, 214]}   # flower beds of the roundabout
+
+    # Routes on which vehicles drive from one view (0 = left, 1 = centre, 2 = right)
+    # to another. They were measured for exactly these videos, ROIs and start times
+    # and are switched off when any of them is changed.
+    #   exit_zone / entry_zone: x1, y1, x2, y2 as fractions of the view, tested
+    #     against the bottom centre of the vehicle box
+    #   lag_frames, tolerance_frames: travel time from the edge of one view to the
+    #     edge of the next, and its spread
+    #   wait_frames: how much longer vehicles may need, for example in dense traffic
+    #   queue: vehicles line up between the views (traffic light), so the one that
+    #     has waited longest is expected next
+    #   decide_frames: how long an entering vehicle is observed before it gets its
+    #     ID (12 if not given)
+    #   front_clock: time the front of the vehicle instead of its last detection
+    #   max_cost: limit for timing error and difference in looks together
+    #   max_difference: limit for the difference in looks alone
+    handoff:
+      - name: "left-centre"
+        source: 0
+        target: 1
+        direction: "right"
+        exit_zone: [0.42, 0.965, 1.05, 1.05]
+        entry_zone: [-0.05, 0.76, 0.14, 1.05]
+        lag_frames: 90
+        tolerance_frames: 60
+        wait_frames: 250
+        max_cost: 2.0
+        front_clock: true
+      - name: "centre-left"
+        source: 1
+        target: 0
+        direction: "left"
+        exit_zone: [-0.05, 0.48, 0.35, 0.69]
+        entry_zone: [0.8, 0.77, 1.05, 0.91]
+        lag_frames: 86
+        tolerance_frames: 12
+        max_cost: 4.5
+      - name: "centre-right"
+        source: 1
+        target: 2
+        direction: "right"
+        exit_zone: [0.86, 0.89, 1.05, 1.05]
+        entry_zone: [-0.05, 0.84, 0.3, 1.05]
+        lag_frames: 75
+        tolerance_frames: 25
+        wait_frames: 150
+        max_cost: 3.3
+        max_difference: 2.5
+      # Vehicles stop at the traffic light before they reach the centre view
+      - name: "right-centre"
+        source: 2
+        target: 1
+        direction: "left"
+        exit_zone: [-0.05, 0.74, 0.12, 0.85]
+        entry_zone: [0.76, 0.66, 1.05, 0.83]
+        lag_frames: 180
+        tolerance_frames: 40
+        wait_frames: 1300
+        queue: true
+        max_cost: 2.3
+
+  # Dusk recording of the thesis: left.mp4, center.mp4, right.mp4. With hand-off
+  # this one preset covers both streets (near lane = Street A, far lane = Street B).
+  dusk:
+    videos: ["left", "center", "right"]
+    views:
+      - roi: [0, 0, 500, 300]
+        start_time: "00:00.500"
+      - roi: [107, 0, 345, 297]
+        start_time: "00:02.000"
+      - roi: [111, 0, 389, 291]
+        start_time: "00:03.300"
+
+    false_objects:
+      - {view: 0, box: [464, 272, 485, 289]}   # "logi" watermark
+      - {view: 2, box: [466, 274, 484, 289]}   # "logi" watermark
+      - {view: 2, box: [318, 157, 499, 202]}   # red restaurant front
+      - {view: 0, box: [0, 220, 48, 260]}      # planting bed
+
+    handoff:
+      - name: "left-centre"
+        source: 0
+        target: 1
+        direction: "right"
+        exit_zone: [0.75, 0.84, 1.05, 1.05]
+        entry_zone: [-0.05, 0.8, 0.35, 1.05]
+        lag_frames: 1
+        tolerance_frames: 18
+        max_cost: 4.5
+        max_difference: 2.6
+        decide_frames: 8
+      - name: "centre-left"
+        source: 1
+        target: 0
+        direction: "left"
+        exit_zone: [-0.05, 0.7, 0.3, 0.85]
+        entry_zone: [0.7, 0.68, 1.05, 0.84]
+        lag_frames: 80
+        tolerance_frames: 12
+        max_cost: 4.5
+        max_difference: 2.6
+        decide_frames: 8
+      - name: "centre-right"
+        source: 1
+        target: 2
+        direction: "right"
+        exit_zone: [0.7, 0.8, 1.05, 1.05]
+        entry_zone: [-0.05, 0.8, 0.3, 1.05]
+        lag_frames: 0
+        tolerance_frames: 18
+        max_cost: 4.5
+        max_difference: 2.6
+        decide_frames: 8
+      - name: "right-centre"
+        source: 2
+        target: 1
+        direction: "left"
+        exit_zone: [-0.05, 0.7, 0.3, 0.85]
+        entry_zone: [0.4, 0.7, 1.05, 0.85]
+        lag_frames: 66
+        tolerance_frames: 12
+        max_cost: 4.5
+        max_difference: 2.6
+        decide_frames: 8

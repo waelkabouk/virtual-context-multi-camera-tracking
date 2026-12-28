@@ -1,11 +1,12 @@
 """Background video processing worker thread."""
 
-from typing import List, Optional, Tuple
-import cv2
-import numpy as np
+from typing import Any, List, Optional, Sequence, Tuple
 import queue
+import sys
 import threading
 import time
+import cv2
+import numpy as np
 from PyQt5.QtCore import QThread, pyqtSignal
 from ..utils.exceptions import ProcessingError
 from ..utils.logger import setup_logger
@@ -14,23 +15,35 @@ from .video_processor import VideoProcessor
 
 logger = setup_logger()
 
-# Maximum UI update rate (FPS) - will be set adaptively based on detected FPS
 # Cap at 60 FPS to prevent UI overload
 MAX_UI_FPS_CAP = 60
 
-# Frame skipping for detection (process every Nth frame)
-DETECTION_SKIP_INTERVAL = 2  # Process detection every 10th frame
+# Frames buffered between two pipeline stages
+QUEUE_SIZE = 15
+
+# OpenCV would use every core for small resizes and starve the inference thread
+OPENCV_THREADS = 2
+
+# With Python's default of 5 ms the detection thread waits too long for its turn
+THREAD_SWITCH_SECONDS = 0.0005
 
 
 class ProcessingWorker(QThread):
-    """Background worker for video processing."""
-    
+    """
+    Background worker for video processing.
+
+    The stages run in parallel, so the slowest one sets the frame rate:
+    read + crop + stack -> detect (GPU) -> identify + annotate -> write
+    """
+
     # Signals
     progress_updated = pyqtSignal(int, int)  # current_frame, total_frames
     frame_processed = pyqtSignal(np.ndarray)  # processed frame
+    handoffs_found = pyqtSignal(list)  # [(route name, ID, frame, tracker ID in the view left), ...]
     finished = pyqtSignal(str)  # output path
+    cancelled = pyqtSignal()
     error = pyqtSignal(str)  # error message
-    
+
     def __init__(
         self,
         caps: List[cv2.VideoCapture],
@@ -45,11 +58,13 @@ class ProcessingWorker(QThread):
         source_width: int = 500,
         source_height: int = 300,
         output_fps: Optional[int] = None,
-        output_codec: str = 'mp4v'
+        output_codec: str = 'mp4v',
+        routes: Sequence = (),
+        false_objects: Sequence[Tuple[int, Tuple[float, float, float, float]]] = ()
     ):
         """
         Initialize processing worker.
-        
+
         Args:
             caps: List of VideoCapture objects
             start_frames: List of starting frame numbers
@@ -64,6 +79,10 @@ class ProcessingWorker(QThread):
             source_height: Source video height
             output_fps: Output video FPS (None = use default from config)
             output_codec: Output video codec
+            routes: Hand-off routes between the views (used when the views are
+                normalized and stacked)
+            false_objects: Things that are mistaken for vehicles, as (view, box)
+                with the box x1, y1, x2, y2 in panel coordinates, like the ROIs
         """
         super().__init__()
         self.caps = caps
@@ -75,304 +94,223 @@ class ProcessingWorker(QThread):
         self.stack = stack
         self.detector = detector
         self.max_frames = max_frames
-        self.source_width = source_width
-        self.source_height = source_height
-        
-        self._is_cancelled = False
-        # Use provided output_fps or default to 30
-        fps = output_fps if output_fps is not None else 30
-        self.frame_processor = FrameProcessor(output_fps=fps, output_codec=output_codec)
+        self.routes = routes if normalize and stack else ()
+        self.false_objects = false_objects
+
+        self.output_fps = output_fps if output_fps else 30
+        self.frame_processor = FrameProcessor(output_fps=self.output_fps, output_codec=output_codec)
         self.video_processor = VideoProcessor(source_width, source_height)
-        
-        # Adaptive UI update throttling based on detected FPS
-        # Cap at MAX_UI_FPS_CAP to prevent UI overload, but allow lower FPS for slower videos
-        self.max_ui_fps = min(fps, MAX_UI_FPS_CAP) if fps > 0 else 30
-        self.min_ui_update_interval = 1.0 / self.max_ui_fps
-        
-        # Queues for parallel I/O processing
-        self.input_queue = queue.Queue(maxsize=15)  # Raw frames from reader
-        self.output_queue = queue.Queue(maxsize=15)  # Processed frames for writer
-        
-        # UI update throttling
+
+        self.min_ui_update_interval = 1.0 / min(self.output_fps, MAX_UI_FPS_CAP)
         self._last_ui_update_time = 0.0
-        
-        # Frame skipping for detection
-        self._frame_counter = 0
-    
+
+        self._stop = threading.Event()
+        self._cancel_requested = False
+        self._failure: Optional[Exception] = None
+
     def cancel(self) -> None:
-        """Cancel processing."""
-        self._is_cancelled = True
-        # Signal threads to stop by putting sentinel values
-        try:
-            # Clear queues and signal stop
-            while not self.input_queue.empty():
-                try:
-                    self.input_queue.get_nowait()
-                except queue.Empty:
-                    break
-            self.input_queue.put(None)
-            
-            while not self.output_queue.empty():
-                try:
-                    self.output_queue.get_nowait()
-                except queue.Empty:
-                    break
-            self.output_queue.put(None)
-        except Exception:
-            pass  # Ignore errors during cleanup
+        """Ask all stages to stop. The worker emits `cancelled` once it has."""
+        self._cancel_requested = True
+        self._stop.set()
         logger.info("Processing cancelled by user")
-    
-    def _reader_thread(self, total_frames: int) -> None:
-        """
-        Reader thread that pre-reads frames from all cameras.
-        
-        Args:
-            total_frames: Total number of frames to read
-        """
-        try:
-            for frame_idx in range(total_frames):
-                if self._is_cancelled:
-                    break
-                
-                # Read frames from all cameras
-                frames = self.frame_processor.read_frames_sync(self.caps)
-                if not frames:
-                    logger.warning(f"Failed to read frames at index {frame_idx}")
-                    self.input_queue.put(None)  # Signal end of reading
-                    break
-                
-                # Put frames in queue (blocking if queue is full)
-                self.input_queue.put((frame_idx, frames))
-            
-            # Signal end of reading
-            self.input_queue.put(None)
-            logger.debug("Reader thread finished")
-        
-        except Exception as e:
-            logger.error(f"Reader thread error: {e}", exc_info=True)
-            self.input_queue.put(None)  # Signal error/end
-    
-    def _writer_thread(self, writer: cv2.VideoWriter, total_frames: int) -> int:
-        """
-        Writer thread that writes processed frames to video.
-        
-        Args:
-            writer: VideoWriter object
-            total_frames: Total number of frames expected
-            
-        Returns:
-            Number of frames written
-        """
-        frame_count = 0
-        try:
-            while frame_count < total_frames:
-                if self._is_cancelled:
-                    break
-                
-                try:
-                    # Get processed frame from queue with timeout for cancellation checks
-                    item = self.output_queue.get(timeout=1.0)
-                    
-                    if item is None:  # Sentinel value - end of processing
-                        break
-                    
-                    frame_idx, processed_frame = item
-                    
-                    if processed_frame is not None:
-                        # Write frame (optimized write_frame skips resize if already correct size)
-                        self.frame_processor.write_frame(
-                            writer,
-                            processed_frame,
-                            self.output_size
-                        )
-                        frame_count += 1
-                
-                except queue.Empty:
-                    # Timeout - check cancellation and continue
-                    continue
-                except Exception as e:
-                    logger.error(f"Writer thread error writing frame: {e}", exc_info=True)
-                    break
-            
-            logger.debug(f"Writer thread finished: {frame_count} frames written")
-            return frame_count
-        
-        except Exception as e:
-            logger.error(f"Writer thread error: {e}", exc_info=True)
-            return frame_count
-    
+
+    def _put(self, target: queue.Queue, item: Any) -> bool:
+        """Put an item, giving up when the pipeline is stopped."""
+        while not self._stop.is_set():
+            try:
+                target.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _get(self, source: queue.Queue) -> Any:
+        """Get an item, or None when the pipeline is stopped or at its end."""
+        while not self._stop.is_set():
+            try:
+                return source.get(timeout=0.2)
+            except queue.Empty:
+                continue
+        return None
+
+    def _stage(self, target, *args) -> threading.Thread:
+        """Run a stage in a thread and stop the pipeline if it fails."""
+        def guarded() -> None:
+            try:
+                target(*args)
+            except Exception as e:
+                logger.error(f"{target.__name__} failed: {e}", exc_info=True)
+                self._failure = self._failure or e
+                self._stop.set()
+
+        thread = threading.Thread(target=guarded, name=target.__name__, daemon=True)
+        thread.start()
+        return thread
+
+    def _read_stage(self, total_frames: int, output: queue.Queue) -> None:
+        """Read, crop and stack the frames of all cameras."""
+        for index in range(total_frames):
+            if self._stop.is_set():
+                return
+            frames = self.frame_processor.read_frames_sync(self.caps)
+            if not frames:
+                logger.warning(f"Failed to read frames at index {index}")
+                break
+            sources = None
+            if self.routes:
+                sources = [self.video_processor.crop_source(f, roi) for f, roi in zip(frames, self.rois)]
+            if not self._put(output, (self._compose(frames), sources)):
+                return
+        self._put(output, None)
+
+    def _compose(self, frames: List[np.ndarray]) -> np.ndarray:
+        """Build the frame that is shown, analysed and written."""
+        if self.normalize:
+            frames = self.video_processor.normalize_frames(frames, self.rois, self.output_size[1])
+        if self.stack and len(frames) > 1:
+            return self.video_processor.stack_frames_horizontally(frames)
+        return frames[0]
+
+    def _detect_stage(self, source: queue.Queue, output: queue.Queue) -> None:
+        """Run the network on every frame."""
+        while True:
+            item = self._get(source)
+            if item is None:
+                break
+            frame, sources = item
+            detections = self.detector.detect(frame) if self.detector else None
+            if not self._put(output, (frame, sources, detections)):
+                return
+        self._put(output, None)
+
+    def _write_stage(self, writer: cv2.VideoWriter, source: queue.Queue) -> None:
+        """Write the processed frames."""
+        while True:
+            frame = self._get(source)
+            if frame is None:
+                return
+            self.frame_processor.write_frame(writer, frame, self.output_size)
+
+    def _prepare_detector(self) -> None:
+        """Start with fresh identities and the seams of this composite."""
+        if not self.detector:
+            return
+        seams: List[int] = []
+        frame_size = (0, 0)
+        if self.routes:
+            widths = self.video_processor.normalized_widths(self.rois, self.output_size[1])
+            seams = np.cumsum(widths)[:-1].tolist()
+            frame_size = (sum(widths), self.output_size[1])
+        self.detector.start_run(
+            self.output_fps, seams, frame_size, self.routes, self._locate_false_objects())
+
+    def _locate_false_objects(self) -> List[Tuple[float, float, float, float]]:
+        """Get the boxes of the known false objects in the composite."""
+        if self.normalize:
+            rois = self.rois
+            sizes = [(width, self.output_size[1])
+                     for width in self.video_processor.normalized_widths(rois, self.output_size[1])]
+        else:
+            # Whole camera images in their own size
+            rois = [(0, 0, self.video_processor.source_width, self.video_processor.source_height)] * len(self.caps)
+            sizes = [(int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+                     for cap in self.caps]
+        shown = len(self.caps) if self.stack else 1
+        boxes = [
+            self.video_processor.locate_in_view(box, rois[view], sizes[view], sum(w for w, _ in sizes[:view]))
+            for view, box in self.false_objects if view < shown
+        ]
+        return [box for box in boxes if box is not None]
+
+    def _count_frames(self) -> int:
+        """Number of frames available in every camera from its start frame."""
+        available = [
+            int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) - start
+            for cap, start in zip(self.caps, self.start_frames)
+        ]
+        if not available or min(available) <= 0:
+            raise ProcessingError("A video has no frames left after its start time")
+        return min(*available, self.max_frames)
+
     def run(self) -> None:
         """Execute video processing."""
+        writer = None
+        threads: List[threading.Thread] = []
+        frame_count = 0
+        switch_interval = sys.getswitchinterval()
         try:
+            sys.setswitchinterval(THREAD_SWITCH_SECONDS)
             logger.info(f"Starting video processing: {self.output_path}")
-            
-            # Set starting frames
+            cv2.setNumThreads(OPENCV_THREADS)
             for cap, start_frame in zip(self.caps, self.start_frames):
                 cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-            
-            # Calculate total frames
-            min_frame_count = float('inf')
-            for cap, start_frame in zip(self.caps, self.start_frames):
-                total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                available = total - start_frame
-                if available > 0:
-                    min_frame_count = min(min_frame_count, available)
-            
-            if min_frame_count == float('inf') or min_frame_count <= 0:
-                raise ProcessingError("Invalid frame count")
-            
-            total_frames = min(min_frame_count, self.max_frames)
-            
-            # Create video writer
-            writer = self.frame_processor.create_video_writer(
-                self.output_path,
-                self.output_size
-            )
-            
-            # Start reader and writer threads
-            reader_thread = threading.Thread(
-                target=self._reader_thread,
-                args=(total_frames,),
-                daemon=True
-            )
-            writer_thread = threading.Thread(
-                target=self._writer_thread,
-                args=(writer, total_frames),
-                daemon=True
-            )
-            
-            reader_thread.start()
-            writer_thread.start()
-            
-            frame_count = 0
-            self._frame_counter = 0  # Reset frame counter for detection skipping
-            
-            # Detect if frame skipping is active
-            # Frame skipping is active when detector is provided and skip interval > 1
-            _frame_skipping_active = (
-                self.detector is not None and 
-                DETECTION_SKIP_INTERVAL > 1
-            )
-            
-            try:
-                # Main processing loop: consume from input_queue, process, put in output_queue
-                while frame_count < total_frames:
-                    if self._is_cancelled:
-                        logger.info("Processing cancelled")
-                        break
-                    
-                    try:
-                        # Get frames from input queue with timeout for cancellation checks
-                        item = self.input_queue.get(timeout=1.0)
-                        
-                        if item is None:  # Sentinel value - end of reading
-                            break
-                        
-                        frame_idx, frames = item
-                        
-                        # Process frames
-                        processed_frame = self._process_frames(frames)
-                        
-                        if processed_frame is not None:
-                            # Put processed frame in output queue
-                            self.output_queue.put((frame_idx, processed_frame))
-                            
-                            # Conditionally throttle UI updates based on frame skipping status
-                            if _frame_skipping_active:
-                                # Frame skipping active: emit every frame without throttling
-                                # (frames are processed fast, so no need to throttle)
-                                self.frame_processed.emit(processed_frame)
-                            else:
-                                # No frame skipping: apply adaptive time-based throttling
-                                # Throttle to detected FPS (capped at MAX_UI_FPS_CAP)
-                                current_time = time.time()
-                                if current_time - self._last_ui_update_time >= self.min_ui_update_interval:
-                                    self.frame_processed.emit(processed_frame)
-                                    self._last_ui_update_time = current_time
-                            
-                            # Emit progress update (less frequent, already efficient)
-                            self.progress_updated.emit(frame_count + 1, total_frames)
-                            
-                            frame_count += 1
-                    
-                    except queue.Empty:
-                        # Timeout - check cancellation and continue
-                        continue
-                    except Exception as e:
-                        logger.error(f"Processing error: {e}", exc_info=True)
-                        break
-                
-                # Signal end of processing to writer thread
-                self.output_queue.put(None)
-                
-                # Wait for threads to finish
-                reader_thread.join(timeout=5.0)
-                writer_thread.join(timeout=10.0)
-                
-                writer.release()
-                
-                if frame_count > 0:
-                    logger.info(f"Processing completed: {frame_count} frames")
-                    self.finished.emit(self.output_path)
-                else:
-                    raise ProcessingError("No frames processed")
-            
-            except Exception as e:
-                # Signal threads to stop
-                self.input_queue.put(None)
-                self.output_queue.put(None)
-                writer.release()
-                raise ProcessingError(f"Frame processing error: {e}") from e
-        
-        except Exception as e:
-            error_msg = f"Processing failed: {str(e)}"
-            logger.error(error_msg, exc_info=True)
-            self.error.emit(error_msg)
-    
-    def _process_frames(self, frames: List[np.ndarray]) -> Optional[np.ndarray]:
-        """
-        Process frames through pipeline.
-        
-        Args:
-            frames: Input frames
-            
-        Returns:
-            Processed frame or None
-        """
-        try:
-            processed = frames.copy()
-            
-            # Normalize if requested
-            if self.normalize:
-                processed = self.video_processor.normalize_frames(
-                    processed,
-                    self.rois,
-                    self.output_size[1]  # target height
-                )
-            
-            # Stack if requested
-            if self.stack:
-                if len(processed) > 1:
-                    result_frame = self.video_processor.stack_frames_horizontally(processed)
-                else:
-                    result_frame = processed[0]
-            else:
-                result_frame = processed[0]
-            
-            # Apply detection if detector is provided (with frame skipping)
-            if self.detector:
-                # Only run detection every Nth frame to improve performance
-                if self._frame_counter % DETECTION_SKIP_INTERVAL == 0:
-                    result_frame = self.detector.detect_and_annotate(result_frame)
-                # For skipped frames, return frame without annotations
-                # (frame is still processed and written, just without detection boxes)
-            
-            # Increment frame counter for next frame
-            self._frame_counter += 1
-            
-            return result_frame
-        
-        except Exception as e:
-            logger.error(f"Frame processing error: {e}", exc_info=True)
-            return None
+            total_frames = self._count_frames()
+            self._prepare_detector()
+            writer = self.frame_processor.create_video_writer(self.output_path, self.output_size)
 
+            composed, detected, processed = (queue.Queue(maxsize=QUEUE_SIZE) for _ in range(3))
+            threads = [
+                self._stage(self._read_stage, total_frames, composed),
+                self._stage(self._detect_stage, composed, detected),
+                self._stage(self._write_stage, writer, processed)
+            ]
+
+            links_sent = 0
+            while True:
+                item = self._get(detected)
+                if item is None:
+                    break
+                frame, sources, detections = item
+                if detections is not None:
+                    result = self.detector.identify(detections, sources)
+                    links = self.detector.handoff.links if self.detector.handoff else []
+                    if len(links) > links_sent:
+                        # The frame of the decision, from which on the ID is visible
+                        self.handoffs_found.emit([
+                            (name, vehicle_id, frame_count, source_track)
+                            for name, vehicle_id, _, _, source_track in links[links_sent:]
+                        ])
+                        links_sent = len(links)
+                    frame = self.detector.annotate_frame(frame, result)
+                if not self._put(processed, frame):
+                    break
+                frame_count += 1
+                self._show(frame)
+                self.progress_updated.emit(frame_count, total_frames)
+            self._put(processed, None)
+        except Exception as e:
+            logger.error(f"Processing failed: {e}", exc_info=True)
+            self._failure = self._failure or e
+            self._stop.set()
+        finally:
+            # The captures and the writer may only be released once no stage uses them
+            for thread in threads:
+                thread.join()
+            if writer is not None:
+                writer.release()
+            for cap in self.caps:
+                cap.release()
+            sys.setswitchinterval(switch_interval)
+
+        if self._failure is not None:
+            self.error.emit(f"Processing failed: {self._failure}")
+        elif self._cancel_requested:
+            self.cancelled.emit()
+        elif frame_count == 0:
+            self.error.emit("Processing failed: No frames processed")
+        else:
+            logger.info(f"Processing completed: {frame_count} frames")
+            self.finished.emit(self.output_path)
+
+    def _show(self, frame: np.ndarray) -> None:
+        """Send a frame to the preview, at most at the video frame rate."""
+        now = time.perf_counter()
+        if now - self._last_ui_update_time < self.min_ui_update_interval:
+            return
+        # Advance by whole intervals: measuring from `now` would drop every
+        # second frame when frames arrive slightly faster than the interval
+        self._last_ui_update_time = max(
+            self._last_ui_update_time + self.min_ui_update_interval,
+            now - self.min_ui_update_interval
+        )
+        self.frame_processed.emit(frame)

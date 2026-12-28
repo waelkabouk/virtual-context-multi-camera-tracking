@@ -1,528 +1,410 @@
 """Video panel UI components."""
 
-from typing import Optional, Deque
-from collections import deque
-import time
+from pathlib import Path
+from typing import List, Optional, Tuple
 import cv2
 import numpy as np
+from PyQt5.QtCore import QRect, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtWidgets import (
-    QWidget, QLabel, QSlider, QVBoxLayout, QHBoxLayout,
-    QFileDialog, QFrame, QLineEdit, QPushButton
+    QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 )
-from PyQt5.QtCore import QTimer, Qt
-from PyQt5.QtGui import QImage, QPixmap, QFont
-from .crop_rectangle import CropRectangle
-from .workers.video_loader import VideoLoaderWorker
 from ..utils.constants import DEFAULT_FPS
 from ..utils.logger import setup_logger
+from .crop_rectangle import CropRectangle
+from .theme import BACKGROUND, MUTED, set_property
+from .transport import PlaybackClock, TimeEdit, Transport
+from .workers.video_loader import VideoLoaderWorker
 
 logger = setup_logger()
 
 
-class VideoPanel(QWidget):
-    """Base video panel with playback controls."""
-    
-    def __init__(self, parent, index: int, width: int, height: int):
+class VideoView(QWidget):
+    """Shows frames in any size, always with the same aspect ratio."""
+
+    def __init__(self, width: int, height: int, placeholder: str = ""):
         """
-        Initialize video panel.
-        
+        Initialize the view.
+
         Args:
-            parent: Parent widget
-            index: Panel index
-            width: Panel width
-            height: Panel height
+            width: Width of the picture, only the ratio to the height matters
+            height: Height of the picture
+            placeholder: Text shown while there is no picture
         """
         super().__init__()
-        self.parent = parent
-        self.index = index
+        self._size = (width, height)
+        self._frame: Optional[np.ndarray] = None
+        self._image: Optional[QImage] = None
+        self.placeholder = placeholder
+        self.overlay: Optional[CropRectangle] = None
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(240, 100)
+
+    def sizeHint(self) -> QSize:
+        """Preferred size."""
+        return QSize(*self._size)
+
+    def set_picture_size(self, width: int, height: int) -> None:
+        """Change the aspect ratio."""
+        self._size = (width, height)
+        self._image = None
+        self.update()
+
+    def picture_rect(self) -> QRect:
+        """Largest centered area with the aspect ratio of the picture."""
+        width, height = self._size
+        scale = min(self.width() / width, self.height() / height)
+        w, h = max(1, int(width * scale)), max(1, int(height * scale))
+        return QRect((self.width() - w) // 2, (self.height() - h) // 2, w, h)
+
+    def show_frame(self, frame: Optional[np.ndarray]) -> None:
+        """Show a BGR frame, or the placeholder if it is None."""
+        self._frame = frame
+        self._image = None
+        self.update()
+
+    def resizeEvent(self, event) -> None:
+        """Keep the overlay on the picture."""
+        self._image = None
+        if self.overlay is not None:
+            self.overlay.setGeometry(self.picture_rect())
+
+    def paintEvent(self, event) -> None:
+        """Draw the current frame."""
+        painter = QPainter(self)
+        target = self.picture_rect()
+        if self._frame is None:
+            painter.fillRect(target, QColor(BACKGROUND))
+            painter.setPen(QColor(MUTED))
+            painter.drawText(target, Qt.AlignCenter | Qt.TextWordWrap, self.placeholder)
+            return
+        if self._image is None:
+            ratio = self.devicePixelRatioF()
+            size = (max(1, round(target.width() * ratio)), max(1, round(target.height() * ratio)))
+            pixels = np.ascontiguousarray(cv2.resize(self._frame, size))
+            self._image = QImage(
+                pixels.data, size[0], size[1], pixels.strides[0], QImage.Format_BGR888).copy()
+        painter.drawImage(target, self._image)
+
+
+class VideoPanel(QFrame):
+    """Base video panel with playback controls."""
+
+    playback_started = pyqtSignal()
+
+    def __init__(self, width: int, height: int, placeholder: str, compact: bool, home_tooltip: str):
+        """
+        Initialize video panel.
+
+        Args:
+            width: Picture width
+            height: Picture height
+            placeholder: Text shown without a video
+            compact: Put the slider in a row of its own
+            home_tooltip: What the first transport button does
+        """
+        super().__init__()
+        self.setObjectName("card")
         self.cap: Optional[cv2.VideoCapture] = None
-        self.video_path: Optional[str] = None  # Store video file path for processing
-        self.playing = False
-        self.frame: Optional[np.ndarray] = None
         self.current_frame = 0
         self.total_frames = 0
-        self.fps = DEFAULT_FPS
-        self.width = width
-        self.height = height
-        self.x = 0
-        self.y = 0
-        self.current_pixmap: Optional[QPixmap] = None
-        
-        # Playback timer (replaces QTimer.singleShot for thread safety)
-        self.playback_timer = QTimer(self)
-        self.playback_timer.timeout.connect(self.show_frame)
-        
-        # FPS tracking
-        self.frame_times: Deque[float] = deque(maxlen=30)  # Track last 30 frames
-        self.current_fps: float = 0.0
-        self.last_frame_time: Optional[float] = None
-        
-        self._setup_ui()
-        self._connect_signals()
-    
-    def _setup_ui(self) -> None:
-        """Set up UI components."""
-        self.layout = QVBoxLayout(self)
-        
-        # Image label with FPS overlay
-        self.image_label = QLabel(self)
-        self.image_label.setFrameShape(QFrame.Box)
-        self.image_label.setStyleSheet("background-color: #34495e;")
-        self.layout.addWidget(self.image_label)
-        
-        # FPS label overlay
-        self.fps_label = QLabel(self.image_label)
-        self.fps_label.setStyleSheet(
-            "background-color: rgba(0, 0, 0, 150); "
-            "color: #00ff00; "
-            "padding: 4px 8px; "
-            "border-radius: 4px;"
-        )
-        font = QFont("Arial", 12, QFont.Bold)
-        self.fps_label.setFont(font)
-        self.fps_label.setText("FPS: --")
-        self.fps_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.fps_label.move(10, 10)
-        self.fps_label.hide()
-        
-        # Controls
-        self.controls_layout = QHBoxLayout()
-        self.play_button = QPushButton("Play")
-        self.pause_button = QPushButton("Pause")
-        self.stop_button = QPushButton("Stop")
-        
-        # Initially disable pause and stop buttons (no video loaded)
-        self.pause_button.setEnabled(False)
-        self.stop_button.setEnabled(False)
-        
-        self.controls_layout.addWidget(self.play_button)
-        self.controls_layout.addWidget(self.pause_button)
-        self.controls_layout.addWidget(self.stop_button)
-        self.layout.addLayout(self.controls_layout)
-        
-        # Slider
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(0, 100)
-        self.layout.addWidget(self.slider)
-        
-        # Time label
-        self.time_label = QLabel("00:00.000 / 00:00.000")
-        self.layout.addWidget(self.time_label)
-        
-        # Seek input
-        self.seek_layout = QHBoxLayout()
-        self.seek_input = QLineEdit()
-        self.seek_input.setPlaceholderText("mm:ss.sss")
-        self.seek_layout.addWidget(self.seek_input)
-        self.seek_button = QPushButton("Seek")
-        self.seek_layout.addWidget(self.seek_button)
-        self.layout.addLayout(self.seek_layout)
-    
-    def _connect_signals(self) -> None:
-        """Connect signals and slots."""
-        self.play_button.clicked.connect(self.play_video)
-        self.pause_button.clicked.connect(self.pause_video)
-        self.stop_button.clicked.connect(self.stop_video)
-        self.slider.valueChanged.connect(self.seek_video)
-        self.seek_button.clicked.connect(lambda: self.seek_to_timestamp())
-        # Allow Enter key to trigger seek
-        self.seek_input.returnPressed.connect(lambda: self.seek_to_timestamp())
-    
-    def update_dimensions(self) -> None:
-        """Update dimensions from crop rectangle (if available)."""
-        if hasattr(self, 'crop_rectangle'):
-            x, y, width, height = self.crop_rectangle.get_rectangle_dimensions()
-            self.x = x
-            self.y = y
-            self.width = width
-            self.height = height
-    
-    def show_preview(self) -> None:
-        """Show preview frame."""
-        if self.cap and self.cap.isOpened():
-            ret, frame = self.cap.read()
-            if ret:
-                # Reset FPS for preview
-                self.frame_times.clear()
-                self.current_fps = 0.0
-                self.last_frame_time = None
-                self.show_frame_on_label(frame)
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.current_frame)
-    
-    def play_video(self) -> None:
-        """Start video playback."""
-        if self.cap is not None and not self.playing:
-            self.playing = True
-            # Reset FPS tracking when starting playback
-            self.frame_times.clear()
-            self.current_fps = 0.0
-            self.last_frame_time = None
-            # Enable pause button when playing, stop button always enabled when video loaded
-            self.pause_button.setEnabled(True)
-            self.stop_button.setEnabled(True)
-            # Start timer and show first frame
-            interval = int(1000 / self.fps) if self.fps > 0 else 33
-            self.playback_timer.start(interval)
-            self.show_frame()
-    
-    def show_frame(self) -> None:
-        """Show current frame (called by timer)."""
-        if self.playing and self.cap and self.cap.isOpened():
-            ret, self.frame = self.cap.read()
-            if ret:
-                self.current_frame += 1
-                # Block signals to prevent recursive seek_video() calls
-                self.slider.blockSignals(True)
-                self.slider.setValue(self.current_frame)
-                self.slider.blockSignals(False)
-                self.update_time_label()
-                self.show_frame_on_label(self.frame)
-                # Timer will automatically call this again
-            else:
-                # End of video
-                self.playing = False
-                self.playback_timer.stop()
-    
-    def _update_fps(self) -> None:
-        """Calculate and update FPS based on frame timing."""
-        current_time = time.time()
-        
-        if self.last_frame_time is not None:
-            frame_delta = current_time - self.last_frame_time
-            if frame_delta > 0:
-                self.frame_times.append(frame_delta)
-                
-                # Calculate average FPS from frame deltas
-                if len(self.frame_times) > 0:
-                    avg_delta = sum(self.frame_times) / len(self.frame_times)
-                    self.current_fps = 1.0 / avg_delta if avg_delta > 0 else 0.0
-                else:
-                    self.current_fps = 0.0
-                
-                # Update FPS label
-                self.fps_label.setText(f"FPS: {self.current_fps:.1f}")
-                self.fps_label.show()
-        
-        self.last_frame_time = current_time
-    
-    def show_frame_on_label(self, frame: np.ndarray) -> None:
-        """
-        Display frame on label.
-        
-        Args:
-            frame: Frame to display
-        """
-        if frame is None or frame.size == 0:
+        self.fps = float(DEFAULT_FPS)
+        self._next_frame = 0  # the one that the capture reads next
+
+        self.view = VideoView(width, height, placeholder)
+        self.transport = Transport(compact, home_tooltip)
+        self.transport.setEnabled(False)
+        self.clock = PlaybackClock(self)
+        self.clock.tick.connect(self._on_tick)
+        self.transport.seek_requested.connect(self.show_at)
+        self.transport.step_requested.connect(self.step)
+        self.transport.play_clicked.connect(self.toggle_playback)
+        self.transport.home_clicked.connect(self.go_home)
+
+        self.layout_ = QVBoxLayout(self)
+        self.layout_.setContentsMargins(10, 8, 10, 10)
+        self.layout_.setSpacing(6)
+
+    @property
+    def has_video(self) -> bool:
+        """Whether a video is loaded."""
+        return self.cap is not None
+
+    def set_video(self, cap: cv2.VideoCapture, total_frames: int, fps: float) -> None:
+        """Take over an opened video and show its first frame."""
+        self.release()
+        self.cap = cap
+        self.total_frames = total_frames
+        self.fps = fps
+        self._next_frame = -1
+        self.transport.set_total(total_frames, fps)
+        self.transport.setEnabled(True)
+        self.show_at(0)
+
+    def release(self) -> None:
+        """Stop playback and close the video. The last picture stays visible."""
+        self.pause()
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+        self.transport.setEnabled(False)
+
+    def show_at(self, frame: int) -> None:
+        """Go to a frame."""
+        if self.cap is None:
             return
-        
-        # Update FPS tracking
-        self._update_fps()
-        
-        # Skip resize if frame is already correct size
-        if frame.shape[1] == self.width and frame.shape[0] == self.height:
-            resized_frame = frame
-        else:
-            frame_copy = frame.copy()
-            resized_frame = cv2.resize(frame_copy, (self.width, self.height))
-        
-        cv2_image = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
-        
-        bytes_per_line = cv2_image.strides[0]
-        q_image = QImage(
-            cv2_image.data.tobytes(),
-            cv2_image.shape[1],
-            cv2_image.shape[0],
-            bytes_per_line,
-            QImage.Format_RGB888
-        )
-        
-        self.current_pixmap = QPixmap.fromImage(q_image)
-        self.image_label.setPixmap(self.current_pixmap)
-    
-    def pause_video(self) -> None:
-        """Pause video playback."""
-        if self.cap is not None and self.playing:
-            self.playing = False
-            self.playback_timer.stop()
-            # Pause button remains enabled (can resume), stop button always enabled when video loaded
-            self.pause_button.setEnabled(True)
-            self.stop_button.setEnabled(True)
-            if hasattr(self.parent, 'status_label'):
-                self.parent.status_label.setText(f"Video {self.index + 1} Paused")
-    
-    def stop_video(self) -> None:
-        """Stop video playback."""
-        if self.cap is not None:
-            self.playing = False
-            self.playback_timer.stop()
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            self.current_frame = 0
-            self.image_label.clear()
-            # Block signals to prevent recursive seek_video() calls
-            self.slider.blockSignals(True)
-            self.slider.setValue(0)
-            self.slider.blockSignals(False)
-            self.update_time_label()
-            # Reset FPS tracking
-            self.frame_times.clear()
-            self.current_fps = 0.0
-            self.last_frame_time = None
-            self.fps_label.hide()
-            # Stop button always enabled when video loaded, pause button enabled when video loaded
-            self.pause_button.setEnabled(True)
-            self.stop_button.setEnabled(True)
-    
-    def seek_video(self) -> None:
-        """Seek to slider position."""
-        if self.cap is not None:
-            self.current_frame = self.slider.value()
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.current_frame)
-            # Verify frame position after seek to handle edge cases
-            actual_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
-            if actual_frame != self.current_frame:
-                self.current_frame = actual_frame
-                # Update slider to match actual position without triggering signal
-                self.slider.blockSignals(True)
-                self.slider.setValue(self.current_frame)
-                self.slider.blockSignals(False)
-            self.update_time_label()
-            if not self.playing:
-                self.show_frame()
-    
-    def update_time_label(self) -> None:
-        """Update time label."""
-        current_time = self.convert_frame_to_time(self.current_frame, self.fps)
-        total_time = self.convert_frame_to_time(self.total_frames, self.fps)
-        self.time_label.setText(f"{current_time} / {total_time}")
-    
-    @staticmethod
-    def convert_frame_to_time(frame: int, fps: float) -> str:
+        frame = max(0, min(frame, self.total_frames - 1))
+        if frame != self._next_frame:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+        ok, image = self.cap.read()
+        self._next_frame = frame + 1 if ok else -1
+        self.current_frame = frame
+        if ok:
+            self.view.show_frame(image)
+        self.transport.set_position(frame)
+
+    def advance(self, count: int = 1) -> bool:
         """
-        Convert frame number to time string.
-        
-        Args:
-            frame: Frame number
-            fps: Frames per second
-            
+        Go some frames forward without seeking, which is much faster.
+
         Returns:
-            Time string in mm:ss.sss format
+            False at the end of the video
         """
-        total_seconds = frame / fps
-        minutes = int(total_seconds // 60)
-        seconds = int(total_seconds % 60)
-        milliseconds = int((total_seconds % 1) * 1000)
-        return f"{minutes:02}:{seconds:02}.{milliseconds:03}"
-    
-    def seek_to_timestamp(self, timestamp: Optional[str] = None) -> None:
-        """
-        Seek to timestamp.
-        
-        Args:
-            timestamp: Timestamp string (mm:ss.sss) or None to use input field
-        """
-        if timestamp is None:
-            timestamp = self.seek_input.text()
-        
-        try:
-            minutes, rest = timestamp.split(":")
-            seconds, milliseconds = rest.split(".")
-            minutes = int(minutes)
-            seconds = int(seconds)
-            milliseconds = int(milliseconds)
-            
-            total_time_in_seconds = minutes * 60 + seconds + milliseconds / 1000.0
-            frame_number = int(total_time_in_seconds * self.fps)
-            
-            # Block signals to prevent recursive seek_video() calls
-            self.slider.blockSignals(True)
-            self.slider.setValue(frame_number)
-            self.slider.blockSignals(False)
-            self.current_frame = frame_number
-            if self.cap:
-                self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.current_frame)
-                # Verify frame position after seek
-                actual_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
-                if actual_frame != self.current_frame:
-                    self.current_frame = actual_frame
-                    self.slider.blockSignals(True)
-                    self.slider.setValue(self.current_frame)
-                    self.slider.blockSignals(False)
-            self.update_time_label()
-            if not self.playing:
-                self.show_frame()
-        except (ValueError, AttributeError) as e:
-            error_msg = f"Invalid timestamp format: {timestamp}. Use mm:ss.sss"
-            logger.warning(error_msg)
-            # Provide user-visible feedback
-            if hasattr(self.parent, 'status_label'):
-                self.parent.status_label.setText(error_msg)
+        if self.cap is None:
+            return False
+        if self._next_frame != self.current_frame + 1:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, self.current_frame + 1)
+        for _ in range(count - 1):
+            self.cap.grab()
+        ok, image = self.cap.read()
+        if not ok:
+            self._next_frame = -1
+            return False
+        self.current_frame += count
+        self._next_frame = self.current_frame + 1
+        self.view.show_frame(image)
+        self.transport.set_position(self.current_frame)
+        return True
+
+    def step(self, count: int) -> None:
+        """Pause and move by some frames."""
+        self.pause()
+        self.show_at(self.current_frame + count)
+
+    def go_home(self) -> None:
+        """Go to the beginning."""
+        self.show_at(0)
+
+    def toggle_playback(self) -> None:
+        """Play or pause."""
+        if self.clock.running:
+            self.pause()
+        elif self.cap is not None:
+            if self.current_frame >= self.total_frames - 1:
+                self.go_home()
+            self.playback_started.emit()
+            self.clock.start(self.fps)
+            self.transport.set_playing(True)
+
+    def pause(self) -> None:
+        """Pause playback."""
+        self.clock.stop()
+        self.transport.set_playing(False)
+
+    def _on_tick(self, count: int) -> None:
+        if not self.advance(count):
+            self.pause()
 
 
 class SourceVideoPanel(VideoPanel):
-    """Source video panel with ROI selection."""
-    
-    def __init__(self, parent, index: int, width: int = 500, height: int = 300):
+    """One camera: video, region of interest and start point."""
+
+    changed = pyqtSignal()                 # video, ROI or start point
+    message = pyqtSignal(str)
+    files_dropped = pyqtSignal(object, list)  # panel, paths
+
+    def __init__(self, name: str, width: int, height: int, formats: List[str]):
         """
         Initialize source video panel.
-        
+
         Args:
-            parent: Parent widget
-            index: Panel index
-            width: Panel width
-            height: Panel height
+            name: Camera name
+            width: Width of the ROI coordinate system
+            height: Height of the ROI coordinate system
+            formats: Supported file extensions
         """
-        super().__init__(parent, index, width, height)
-        self.image_label.setFixedSize(self.width, self.height)
-        
-        # Add crop rectangle
-        self.crop_rectangle = CropRectangle(
-            self.image_label,
-            initial_width=width,
-            initial_height=height
-        )
-        self.crop_rectangle.setFixedSize(self.width, self.height)
-        self.crop_rectangle.move(0, 0)
-        self.crop_rectangle.center_crop_rectangle()
-        
-        # Open button
-        self.open_button = QPushButton("Open Video")
-        self.controls_layout.addWidget(self.open_button)
-        self.open_button.clicked.connect(self.open_video)
-        
-        # Video loader worker
+        super().__init__(width, height, f"Drop the {name.lower()} video here\nor click Open", True,
+                         "Go to the start point")
+        self.name = name
+        self.formats = [extension.lower() for extension in formats]
+        self.video_path: Optional[str] = None
+        self.start_frame = 0
+        self.frame_height = 0
         self.video_loader: Optional[VideoLoaderWorker] = None
-    
+        self.setAcceptDrops(True)
+
+        title = QLabel(name)
+        title.setObjectName("title")
+        self.file_label = QLabel("No video")
+        self.file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        set_property(self.file_label, "tone", "muted")
+        self.open_button = QPushButton("Open…")
+        self.open_button.setFocusPolicy(Qt.TabFocus)
+        self.open_button.clicked.connect(self.open_video)
+        header = QHBoxLayout()
+        header.addWidget(title)
+        header.addWidget(self.file_label, 1)
+        header.addWidget(self.open_button)
+
+        self.crop_rectangle = CropRectangle(self.view, width, height)
+        self.crop_rectangle.hide()
+        self.view.overlay = self.crop_rectangle
+        self.crop_rectangle.roi_changed.connect(self.changed)
+
+        self.start_edit = TimeEdit("Processing begins here. Type mm:ss.sss and press Enter to change it.")
+        self.start_edit.time_entered.connect(self._on_start_entered)
+        self.start_button = QPushButton("Set start here")
+        self.start_button.setToolTip("Begin processing this camera at the frame shown above")
+        self.start_button.clicked.connect(lambda: self.set_start(self.current_frame))
+        self.reset_button = QPushButton("Reset region")
+        self.reset_button.setToolTip("Select the full frame")
+        self.reset_button.clicked.connect(self.crop_rectangle.reset)
+        self.setup_row = QWidget()
+        self.setup_row.setEnabled(False)
+        row = QHBoxLayout(self.setup_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(QLabel("Start"))
+        row.addWidget(self.start_edit)
+        row.addWidget(self.start_button)
+        row.addStretch()
+        row.addWidget(self.reset_button)
+        for button in (self.start_button, self.reset_button):
+            button.setFocusPolicy(Qt.TabFocus)
+
+        self.layout_.addLayout(header)
+        self.layout_.addWidget(self.view, 1)
+        self.layout_.addWidget(self.transport)
+        self.layout_.addWidget(self.setup_row)
+
+    @property
+    def is_loading(self) -> bool:
+        """Whether a video is being opened."""
+        return self.video_loader is not None
+
+    @property
+    def roi(self) -> Tuple[int, int, int, int]:
+        """Region of interest (x, y, width, height)."""
+        return self.crop_rectangle.get_rectangle_dimensions()
+
+    def set_start(self, frame: int) -> None:
+        """Set the first frame that will be processed."""
+        self.start_frame = max(0, min(frame, self.total_frames - 1))
+        self.start_edit.show_frame(self.start_frame, self.fps)
+        self.changed.emit()
+
+    def _on_start_entered(self, frame: int) -> None:
+        self.set_start(frame)
+        self.go_home()
+
+    def go_home(self) -> None:
+        """Go to the start point."""
+        self.show_at(self.start_frame)
+
     def open_video(self) -> None:
-        """Open video file asynchronously."""
-        # Prevent opening new video while one is loading
-        if self.video_loader and self.video_loader.isRunning():
-            logger.warning("Video loading already in progress")
+        """Let the user choose a video file."""
+        patterns = " ".join(f"*{extension}" for extension in self.formats)
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Open {self.name.lower()} video", str(Path(self.video_path or "").parent),
+            f"Video Files ({patterns})")
+        if path:
+            self.load_video(path)
+
+    def load_video(self, path: str) -> None:
+        """Load a video file in the background."""
+        if self.video_loader is not None:
+            self.message.emit(f"{self.name}: a video is already being loaded")
             return
-        
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open Video",
-            "",
-            "Video Files (*.mp4 *.avi *.mkv)"
-        )
-        
-        if file_path:
-            # Show loading status
-            if hasattr(self.parent, 'status_label'):
-                self.parent.status_label.setText(f"Loading video {self.index + 1}...")
-            self.open_button.setEnabled(False)
-            self.open_button.setText("Loading...")
-            
-            # Load video asynchronously
-            self.video_loader = VideoLoaderWorker(file_path)
-            self.video_loader.video_loaded.connect(self._on_video_loaded)
-            self.video_loader.error.connect(self._on_video_error)
-            self.video_loader.start()
-    
-    def _on_video_loaded(self, cap, total_frames: int, fps: float, file_path: str) -> None:
-        """Handle video loaded signal."""
-        try:
-            # Stop any ongoing playback
-            if self.playing:
-                self.playing = False
-                self.playback_timer.stop()
-            
-            # Release old video if exists
-            if self.cap:
-                self.cap.release()
-            
-            self.cap = cap
-            self.video_path = file_path  # Store video path for processing
-            self.total_frames = total_frames
-            self.fps = fps
-            self.playing = False
-            self.current_frame = 0
-            self.slider.setMaximum(self.total_frames)
-            self.update_time_label()
-            self.show_preview()
-            
-            if hasattr(self.parent, 'status_label'):
-                self.parent.status_label.setText(f"Loaded: Video {self.index + 1}")
-            # Ensure pause and stop buttons are enabled after video loads
-            self.pause_button.setEnabled(True)
-            self.stop_button.setEnabled(True)
-            logger.info(f"Video loaded successfully")
-        except Exception as e:
-            logger.error(f"Error setting up video: {e}", exc_info=True)
-            if hasattr(self.parent, 'status_label'):
-                self.parent.status_label.setText(f"Error: {str(e)}")
-        finally:
-            self.open_button.setEnabled(True)
-            self.open_button.setText("Open Video")
-    
-    def _on_video_error(self, error_msg: str) -> None:
-        """Handle video loading error."""
-        logger.error(f"Video loading error: {error_msg}")
-        if hasattr(self.parent, 'status_label'):
-            self.parent.status_label.setText(f"Error: {error_msg}")
+        self.open_button.setEnabled(False)
+        self._show_file(f"Loading {Path(path).name}…", "muted", path)
+        self.video_loader = VideoLoaderWorker(path)
+        self.video_loader.video_loaded.connect(self._on_video_loaded)
+        self.video_loader.error.connect(self._on_video_error)
+        self.video_loader.start()
+        self.changed.emit()
+
+    def _show_file(self, text: str, tone: str, tooltip: str) -> None:
+        self.file_label.setText(text)
+        self.file_label.setToolTip(tooltip)
+        set_property(self.file_label, "tone", tone)
+
+    def _end_loading(self) -> None:
+        self.video_loader.wait(2000)
+        self.video_loader = None
         self.open_button.setEnabled(True)
-        self.open_button.setText("Open Video")
+
+    def _on_video_loaded(self, cap, total_frames: int, fps: float, path: str) -> None:
+        """Show a loaded video."""
+        self._end_loading()
+        self.video_path = path
+        self.frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.set_video(cap, total_frames, fps)
+        self._show_file(Path(path).name, "muted", path)
+        self.crop_rectangle.show()
+        self.setup_row.setEnabled(True)
+        self.set_start(0)  # the start point of the previous video means nothing here
+
+    def _on_video_error(self, error_msg: str) -> None:
+        """Report a video that cannot be opened. A video loaded before stays."""
+        self._end_loading()
+        if self.has_video:
+            self._show_file(Path(self.video_path).name, "muted", self.video_path)
+        else:
+            self._show_file("Could not be opened", "bad", error_msg)
+        self.message.emit(f"{self.name}: {error_msg}")
+        self.changed.emit()
+
+    def _dropped_videos(self, event) -> List[str]:
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        return [path for path in paths if Path(path).suffix.lower() in self.formats]
+
+    def dragEnterEvent(self, event) -> None:
+        """Accept video files."""
+        if self._dropped_videos(event):
+            event.acceptProposedAction()
+            set_property(self, "dropTarget", True)
+
+    def dragLeaveEvent(self, event) -> None:
+        """Remove the highlight."""
+        set_property(self, "dropTarget", False)
+
+    def dropEvent(self, event) -> None:
+        """Load the dropped videos."""
+        set_property(self, "dropTarget", False)
+        event.acceptProposedAction()
+        self.files_dropped.emit(self, self._dropped_videos(event))
 
 
 class ResultVideoPanel(VideoPanel):
-    """Result video panel for displaying processed output."""
-    
-    def __init__(self, parent, width: int, height: int):
+    """Shows the output while it is made and plays it afterwards."""
+
+    def __init__(self, width: int, height: int):
         """
         Initialize result video panel.
-        
-        Args:
-            parent: Parent widget
-            width: Panel width
-            height: Panel height
-        """
-        super().__init__(parent, 3, width, height)
-        self.is_streaming = False
-        self.image_label.setFixedSize(self.width, self.height)
-    
-    def pre_stream(self, total_frames: int, fps: Optional[float] = None) -> None:
-        """
-        Prepare for streaming.
-        
-        Args:
-            total_frames: Total number of frames
-            fps: FPS to use (None = use DEFAULT_FPS)
-        """
-        if not self.is_streaming:
-            self.total_frames = total_frames
-            self.fps = fps if fps is not None else DEFAULT_FPS
-            self.current_frame = 0
-            self.slider.setMaximum(self.total_frames)
-            self.update_time_label()
-            if hasattr(self.parent, 'status_label'):
-                self.parent.status_label.setText("Streaming...")
-            self.is_streaming = True
-            # Reset FPS tracking for streaming
-            self.frame_times.clear()
-            self.current_fps = 0.0
-            self.last_frame_time = None
-    
-    def stream_frame(self, frame: np.ndarray) -> None:
-        """
-        Stream a processed frame.
-        
-        Args:
-            frame: Frame to display
-        """
-        if self.is_streaming:
-            # Frame should already be correct size from processing
-            # Resize will be handled in show_frame_on_label if needed
-            
-            self.current_frame += 1
-            
-            # Batch widget updates: update slider and time label every 5 frames
-            if self.current_frame % 5 == 0 or self.current_frame == 1:
-                # Block signals to prevent recursive seek_video() calls
-                self.slider.blockSignals(True)
-                self.slider.setValue(self.current_frame)
-                self.slider.blockSignals(False)
-                self.update_time_label()
-            
-            # Always update image display (visual feedback is most important)
-            self.show_frame_on_label(frame)
 
+        Args:
+            width: Picture width
+            height: Picture height
+        """
+        super().__init__(width, height, "Process the videos to see the result here", False,
+                         "Go to the beginning")
+        self.layout_.addWidget(self.view, 1)
+        self.layout_.addWidget(self.transport)
+
+    def begin_stream(self, size: Tuple[int, int], total_frames: int, fps: float) -> None:
+        """Prepare for showing frames while they are processed."""
+        self.release()
+        self.view.set_picture_size(*size)
+        self.view.show_frame(None)
+        self.current_frame = 0
+        self.transport.set_total(total_frames, fps)
+        self.transport.set_position(0)

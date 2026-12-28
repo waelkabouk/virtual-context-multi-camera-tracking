@@ -1,24 +1,19 @@
+# Tested together with Python 3.13 on Windows 11 and a GTX 1650 Ti.
+# PyPI only has CPU builds of PyTorch for Windows, the CUDA builds are here:
+--extra-index-url https://download.pytorch.org/whl/cu124
+
 # Core dependencies
-opencv-python==4.12.0.88
-numpy==2.2.6
+opencv-python==4.13.0.92
+numpy==2.4.4
 PyQt5==5.15.11
+PyYAML>=6.0.3
 
 # Computer Vision
-ultralytics==8.3.235
-cvzone==1.5.6
-torch==2.6.0
-torchvision==0.21.0
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124
+ultralytics==8.4.37
+cvzone==1.6.1
+onnxruntime==1.32.0
 
 # Tracking
-filterpy==1.4.5
-lapx==0.9.2
-
-# Utilities
-PyYAML>=6.0.3
-tqdm>=4.64.0
-scipy>=1.4.1
-matplotlib>=3.2.2
-Pillow>=7.1.2
-requests>=2.23.0
-scikit-image>=0.19.3
-hydra-core>=1.2.0
+lapx==0.9.4
