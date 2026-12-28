@@ -398,7 +398,10 @@ Check `logs/app.log` for detailed error messages and debugging information.
 
 ## License
 
-[Add your license information here]
+Copyright (C) 2025-2026 Wael Kabouk
+
+This project is licensed under the GNU Affero General Public License v3.0, see [LICENSE](LICENSE). The libraries and models
+it uses have their own licenses.
 
 ## Acknowledgments
 
