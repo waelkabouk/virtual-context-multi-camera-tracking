@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0 (unreleased)
+## 2.0 (2026-12-28)
 
 Compared with the code before this version. The thesis code is tagged `v1.0-thesis`.
 
