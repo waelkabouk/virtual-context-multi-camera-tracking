@@ -39,6 +39,9 @@ logs/*.log
 *.swo
 *~
 
+# Thesis document, not published here
+VCB-MCVT-MSc-Thesis.pdf
+
 # Claude Code
 .claude/
 CLAUDE.md
